@@ -112,3 +112,52 @@ test('rollupBuckets24h tracks 48 aligned 30-min buckets and stale_24h accurately
   assert.equal(summary.stale_24h, true)
   assert.equal(summary.summary_24h.total, 3)
 })
+
+test('buildVmIqSummary returns chronological recent_outcomes capped at 12 and total history_count', () => {
+  const base = Date.parse('2026-11-27T02:00:00Z')
+  const store = createGptIqStore({ settings: memorySettings(), now: () => base })
+  // history is stored newest-first (index 0 = newest)
+  const newestFirst = [
+    'degraded',
+    'normal',
+    'error',
+    'normal',
+    'unknown',
+    'normal',
+    'normal',
+    'normal',
+    'normal',
+    'normal',
+    'normal',
+    'degraded',
+    'error',
+    'normal',
+  ].map((status, idx) => ({
+    at: new Date(base - idx * 60_000).toISOString(),
+    status,
+    raw_status: status,
+    reference_only: false,
+    benchmark: 'pelican',
+    model: 'gpt-6-astra',
+    reasoning_effort: 'low',
+    duration_ms: 1000,
+    isolated: false,
+    reason: '',
+    error: null,
+    trigger: 'scheduled',
+  }))
+  const rec = store.patchSlotState('vm-1', (st) => {
+    st.last_status = 'degraded'
+    st.last_checked_at = newestFirst[0].at
+    st.history = newestFirst
+    return st
+  })
+  const summary = buildVmIqSummary(rec, resolveEffectiveIqPolicy(store.readConfig(), rec), { now: base })
+  assert.equal(summary.history_count, 14)
+  assert.equal(summary.recent_outcomes.length, 12)
+  // Chronological: oldest of the latest 12 first, newest last
+  assert.equal(summary.recent_outcomes[0], 'degraded')
+  assert.equal(summary.recent_outcomes[11], 'degraded')
+  assert.equal(summary.recent_outcomes[10], 'normal')
+  assert.equal(summary.recent_outcomes[9], 'error')
+})

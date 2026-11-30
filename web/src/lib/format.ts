@@ -10,23 +10,48 @@ export function pct(value: unknown): number {
   return leftoverSettingsPct ? n : n * 100
 }
 
+function isCodexWindowExpired(
+  row: { expired?: boolean; reset_at?: unknown } | null | undefined,
+  now?: number
+): boolean {
+  if (!row) return false
+  if (row.expired === true) return true
+  if (now == null || row.reset_at == null || row.reset_at === '') return false
+  const ms =
+    typeof row.reset_at === 'number'
+      ? row.reset_at > 0 && row.reset_at < 1e12
+        ? row.reset_at * 1000
+        : row.reset_at
+      : Date.parse(String(row.reset_at))
+  return Number.isFinite(ms) && ms > 0 && ms <= now
+}
+
 export function usedPctOf(
   source:
     | {
         utilization_5h?: unknown
         utilization_7d?: unknown
         codex_usage?: {
-          windows?: Array<{ id?: string; used_percent?: unknown }>
+          windows?: Array<{
+            id?: string
+            used_percent?: unknown
+            reset_at?: unknown
+            expired?: boolean
+          }>
         } | null
       }
     | null
     | undefined,
-  window: '5h' | '7d'
+  window: '5h' | '7d',
+  now?: number
 ): number {
   const hit = source?.codex_usage?.windows?.find((row) => row?.id === window)
-  if (hit?.used_percent != null && hit.used_percent !== '') {
-    const n = Number(hit.used_percent)
-    if (Number.isFinite(n)) return Math.max(0, Math.min(100, n))
+  if (hit) {
+    if (isCodexWindowExpired(hit, now)) return 0
+    if (hit.used_percent != null && hit.used_percent !== '') {
+      const n = Number(hit.used_percent)
+      if (Number.isFinite(n)) return Math.max(0, Math.min(100, n))
+    }
   }
   return pct(window === '5h' ? source?.utilization_5h : source?.utilization_7d)
 }

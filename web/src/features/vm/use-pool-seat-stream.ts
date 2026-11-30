@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import type {
   PoolProxySnapshot,
   PoolQueueSummary,
+  PoolQuotaSnapshot,
   PoolSeatSnapshot,
   Vm,
   VmDetailPayload,
@@ -129,6 +130,55 @@ export function mergeProxyVm(vm: Vm, snap: PoolProxySnapshot): Vm {
   return { ...vm, proxy: { ...current, ...next } }
 }
 
+const QUOTA_FIELDS = [
+  'utilization_5h',
+  'utilization_7d',
+  'utilization_7d_oi',
+  'reset_5h',
+  'reset_7d',
+  'reset_7d_oi',
+  'status_5h',
+  'status_7d',
+  'status_7d_oi',
+  'fable',
+  'codex_usage',
+  'reset_credits',
+  'codex_credits',
+  'claude_reset_credits',
+  'iq_check',
+  'auto_reset',
+  'schedulable',
+  'schedule_state',
+  'unschedulable_reason',
+  'unschedulable_text',
+] as const satisfies readonly (keyof Vm)[]
+
+function sameFieldValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (a == null || b == null) return false
+  if (typeof a !== 'object' || typeof b !== 'object') return false
+  try {
+    return JSON.stringify(a) === JSON.stringify(b)
+  } catch {
+    return false
+  }
+}
+
+/** 实时额度 / 测智 / 重置补丁帧：只合并帧里出现的字段，无变化时保持引用不变。 */
+export function mergeQuotaVm(vm: Vm, snap: PoolQuotaSnapshot): Vm {
+  const live = snap.vms?.[vm.id]
+  if (!live || typeof live !== 'object') return vm
+  let next: Vm | null = null
+  for (const key of QUOTA_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(live, key)) continue
+    const incoming = live[key]
+    if (sameFieldValue(vm[key], incoming)) continue
+    if (!next) next = { ...vm }
+    ;(next as Record<string, unknown>)[key] = incoming
+  }
+  return next ?? vm
+}
+
 /** 全局排队不挂在任何 VM 上，单独写进列表缓存的 `pool_queue`。 */
 export function mergePoolQueue(
   prev: PoolQueueSummary | undefined,
@@ -202,15 +252,20 @@ export function usePoolSeatStream() {
       )
     }
 
-    const applyLiveSnap = () => {
-      if (!liveSnap || applying) return
+    const applyPatch = (patch: (vm: Vm) => Vm, queue?: PoolSeatSnapshot) => {
+      if (applying) return
       applying = true
       try {
-        const snap = liveSnap
-        patchVms((vm) => mergeSeatVm(vm, snap), snap)
+        patchVms(patch, queue)
       } finally {
         applying = false
       }
+    }
+
+    const applyLiveSnap = () => {
+      if (!liveSnap) return
+      const snap = liveSnap
+      applyPatch((vm) => mergeSeatVm(vm, snap), snap)
     }
 
     // 列表 / 总览 / 详情的 refetch 整份替换缓存。连接还在时，用最近一帧席位盖回去，
@@ -250,7 +305,10 @@ export function usePoolSeatStream() {
                 applyLiveSnap()
               } else if (frame.event === 'proxy') {
                 const snap = JSON.parse(frame.data) as PoolProxySnapshot
-                patchVms((vm) => mergeProxyVm(vm, snap))
+                applyPatch((vm) => mergeProxyVm(vm, snap))
+              } else if (frame.event === 'quota') {
+                const snap = JSON.parse(frame.data) as PoolQuotaSnapshot
+                applyPatch((vm) => mergeQuotaVm(vm, snap))
               }
             } catch {
               // 单帧损坏只丢这一帧，下一次变化会再推完整快照。

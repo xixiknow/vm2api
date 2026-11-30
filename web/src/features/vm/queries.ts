@@ -31,9 +31,18 @@ export function vmsListQueryOptions(refetchInterval?: number) {
       return { items: data.items || [], pool_queue: data.pool_queue }
     },
     ...(refetchInterval
-      ? { refetchInterval, refetchOnWindowFocus: false }
+      ? {
+          refetchInterval,
+          staleTime: 0,
+          refetchOnWindowFocus: true,
+        }
       : {}),
   })
+}
+
+export async function fetchFreshVmsList() {
+  const data = await api<VmsListResponse>('/api/panel/vms?refresh=1')
+  return { items: data.items || [], pool_queue: data.pool_queue }
 }
 
 export function vmQueryOptions(id: string) {

@@ -1,8 +1,14 @@
-import type { PoolProxySnapshot, PoolSeatSnapshot, Vm } from '@/types/panel-vm'
+import type {
+  PoolProxySnapshot,
+  PoolQuotaSnapshot,
+  PoolSeatSnapshot,
+  Vm,
+} from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
 import {
   mergePoolQueue,
   mergeProxyVm,
+  mergeQuotaVm,
   mergeSeatSnapshot,
   parseSseFrames,
   isLiveSeatQueryKey,
@@ -224,4 +230,63 @@ it('does not clear Gemini request counts using an unrelated worker seat stream',
   })
   expect(result[0]).toBe(gemini)
   expect(result[0].inflight).toBe(4)
+})
+
+describe('quota live patch merge', () => {
+  const vm = {
+    id: 'vm-gpt-1',
+    utilization_5h: 0.9,
+    utilization_7d: 0.4,
+    reset_credits: { available_count: 2 },
+  } as Vm
+  const frame = (vms: PoolQuotaSnapshot['vms']): PoolQuotaSnapshot => ({
+    vms,
+    ts: 1,
+  })
+
+  it('merges updated 5h/7d, reset credits, iq_check and auto_reset fields', () => {
+    const next = mergeQuotaVm(
+      vm,
+      frame({
+        'vm-gpt-1': {
+          utilization_5h: 0.05,
+          reset_credits: { available_count: 1 },
+          auto_reset: {
+            enabled: true,
+            mode: 'inherit',
+            has_overrides: false,
+            auto_paused: false,
+            paused_reason: null,
+            daily_count: 1,
+            max_per_day: 2,
+            last_reset_at: '2026-11-30T12:00:00Z',
+            last_result: 'ok',
+            should_rescue: false,
+          },
+        },
+      })
+    )
+    expect(next).not.toBe(vm)
+    expect(next.utilization_5h).toBe(0.05)
+    expect(next.utilization_7d).toBe(0.4)
+    expect(next.reset_credits).toEqual({ available_count: 1 })
+    expect(next.auto_reset?.daily_count).toBe(1)
+  })
+
+  it('keeps row identity when no fields changed or VM is absent', () => {
+    expect(
+      mergeQuotaVm(
+        vm,
+        frame({
+          'vm-gpt-1': {
+            utilization_5h: 0.9,
+            reset_credits: { available_count: 2 },
+          },
+        })
+      )
+    ).toBe(vm)
+    expect(mergeQuotaVm(vm, frame({ 'other-vm': { utilization_5h: 0 } }))).toBe(
+      vm
+    )
+  })
 })

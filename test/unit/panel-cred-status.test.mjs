@@ -584,6 +584,26 @@ test('quotaFromAccount clears to 0 and active when reset has elapsed', () => {
   assert.equal(q.status_5h, 'active')
 })
 
+test('quotaFromAccount clears elapsed official 5h/7d windows even without response headers', () => {
+  const now = Date.parse('2026-11-30T12:00:00.000Z')
+  const pastReset = new Date(now - 60_000).toISOString()
+  const futureReset = new Date(now + 4 * 24 * 3600_000).toISOString()
+  const acc = {
+    unified: {
+      official: {
+        updated_at: new Date(now - 2 * 3600_000).toISOString(),
+        '5h': { utilization: 1, status: 'rejected', reset: pastReset },
+        '7d': { utilization: 0.62, status: 'allowed', reset: futureReset },
+      },
+    },
+  }
+  const q = quotaFromAccount(acc, undefined, { now })
+  assert.equal(q.utilization_5h, 0)
+  assert.equal(q.status_5h, 'active')
+  assert.equal(q.utilization_7d, 0.62)
+  assert.equal(q.status_7d, 'allowed')
+})
+
 test('Pro rate metadata vetoes usage-derived Max but never a verified profile', () => {
   const fable = { usage_has_fable: true, utilization_7d_oi: 0, status_7d_oi: 'allowed' }
   assert.equal(inferClaudeTier({ has_token: true, rate_limit_tier: 'default_claude_ai' }, fable).key, 'pro')

@@ -1,6 +1,7 @@
 import type { StatusTone } from '@/types/status'
 import type {
   GptIqBenchmark,
+  GptIqHistoryItem,
   GptIqSlotMode,
   GptIqStatus,
   GptIqVmSummary,
@@ -148,6 +149,104 @@ export const IQ_BUCKET_LABEL: Record<IqBucketState, string> = {
   caution: '存在未知或部分异常',
   warn: '测智异常',
   none: '无测智记录',
+}
+
+/** 与 24h 色彩条（48 个 30 分钟格）保持 1:1 等格等长。 */
+export const RECENT_IQ_RUNS = 48
+
+export type RecentIqSlot = {
+  item: GptIqHistoryItem | null
+  state: IqBucketState
+  /** 距最新一次的倒数序号（1 = 最近一次）；空位为 null。 */
+  fromLatest: number | null
+}
+
+export type RecentIqSummary = {
+  capacity: number
+  total: number
+  normal: number
+  degraded: number
+  unknown: number
+  error: number
+  /** 固定长度 `capacity`（左旧右新，不足时左侧补 `none` 空位）。 */
+  slots: RecentIqSlot[]
+}
+
+export function iqOutcomeState(
+  status: GptIqStatus | null | undefined,
+  referenceOnly = false
+): IqBucketState {
+  if (status === 'degraded') return referenceOnly ? 'caution' : 'bad'
+  if (status === 'error') return 'warn'
+  if (status === 'unknown') return 'caution'
+  if (status === 'normal') return referenceOnly ? 'caution' : 'ok'
+  return 'none'
+}
+
+export function iqHistoryItemState(item: GptIqHistoryItem): IqBucketState {
+  return iqOutcomeState(item.status, item.reference_only)
+}
+
+/**
+ * 将倒序（最新在前）的 `history` 组装为固定 `capacity` 格（默认 48）的逐次色彩条数据：
+ * 左侧补空位、右侧按时间正序排列（最右一格为最近一次），确保总长度始终与 24h 48 格条一致。
+ */
+export function buildRecentIqSlots(
+  history: readonly GptIqHistoryItem[] | null | undefined,
+  capacity = RECENT_IQ_RUNS
+): RecentIqSummary {
+  const cap = Math.max(1, Math.trunc(capacity))
+  const recentNewestFirst = Array.isArray(history) ? history.slice(0, cap) : []
+  const chronological = [...recentNewestFirst].reverse()
+  const padCount = Math.max(0, cap - chronological.length)
+
+  let normal = 0
+  let degraded = 0
+  let unknown = 0
+  let error = 0
+  for (const item of chronological) {
+    if (item.status === 'normal') normal += 1
+    else if (item.status === 'degraded') degraded += 1
+    else if (item.status === 'unknown') unknown += 1
+    else error += 1
+  }
+
+  const slots: RecentIqSlot[] = []
+  for (let i = 0; i < padCount; i += 1) {
+    slots.push({ item: null, state: 'none', fromLatest: null })
+  }
+  const len = chronological.length
+  for (let i = 0; i < len; i += 1) {
+    const item = chronological[i]
+    slots.push({
+      item,
+      state: iqHistoryItemState(item),
+      fromLatest: len - i,
+    })
+  }
+
+  return {
+    capacity: cap,
+    total: len,
+    normal,
+    degraded,
+    unknown,
+    error,
+    slots,
+  }
+}
+
+/** 列表排序权重：风险高、需立即处理的排在前面（降序默认最高风险优先）。 */
+export function iqSortScore(iq: GptIqVmSummary | null | undefined): number | null {
+  if (!iq) return null
+  if (iq.isolated) return 90
+  if (iq.status === 'degraded') return iq.reference_only ? 70 : 80
+  if (iq.status === 'error') return 60
+  if (iq.status === 'unknown') return 50
+  if (iq.running) return 40
+  if (iq.status === 'normal') return iq.reference_only ? 30 : 20
+  if (iq.enabled) return 10
+  return 0
 }
 
 export function fmtDurationSec(ms: number | null | undefined): string {

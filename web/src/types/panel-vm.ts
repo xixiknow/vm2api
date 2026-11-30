@@ -426,6 +426,7 @@ export type Vm = {
       reset_at?: string | null
       reset_after_seconds?: number | null
       window_minutes?: number | null
+      expired?: boolean
     }>
     quota?: {
       utilization_5h?: number | null
@@ -669,6 +670,19 @@ export type Vm = {
   window_7d_tokens?: number
   /** 近 24h 每 30 分钟 [成功, 失败]，最后一格是当前；无请求为 null。 */
   health_24h?: Array<[number, number]> | null
+  /** GPT（Codex）槽位自动重置券摘要。 */
+  auto_reset?: {
+    enabled: boolean
+    mode: 'inherit' | 'enabled' | 'disabled'
+    has_overrides: boolean
+    auto_paused: boolean
+    paused_reason: string | null
+    daily_count: number
+    max_per_day: number
+    last_reset_at: string | null
+    last_result: string | null
+    should_rescue: boolean
+  } | null
   /** GPT（Codex）槽位测智摘要（由 manxue.ai 桥接检测写入）。 */
   iq_check?: {
     enabled: boolean
@@ -692,6 +706,8 @@ export type Vm = {
     has_artifact: boolean
     stale_24h: boolean
     consecutive_degraded: number
+    history_count?: number
+    recent_outcomes?: Array<'normal' | 'degraded' | 'unknown' | 'error'>
     summary_24h: {
       total: number
       normal: number
@@ -756,6 +772,12 @@ export type PoolProxyLive = Pick<
 /** `GET /api/panel/pool/stream` 的 `event: proxy` 负载；键为 VM id。 */
 export type PoolProxySnapshot = {
   proxies: Record<string, PoolProxyLive>
+  ts: number
+}
+
+/** `GET /api/panel/pool/stream` 的 `event: quota` 负载；键为 VM id，仅含变动的实时字段。 */
+export type PoolQuotaSnapshot = {
+  vms: Record<string, Partial<Vm>>
   ts: number
 }
 

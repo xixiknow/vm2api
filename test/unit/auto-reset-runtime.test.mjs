@@ -316,3 +316,27 @@ test('resetOpenaiQuota enforces per-slot single-flight lock to prevent concurren
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('vmSummaryForPanel exposes Codex auto-reset status and returns null for Claude slots', () => {
+  const settings = memorySettings()
+  const codexVm = codexVmFixture('vm-gpt-1')
+  const rt = createAutoResetRuntime({
+    projectRoot: '/tmp/unused',
+    settings: () => settings,
+    lookupVm: (id) => (id === 'vm-gpt-1' ? codexVm : null),
+    listAllVms: () => [codexVm],
+    now: () => BASE_NOW,
+    log: () => {},
+  })
+  const saved = rt.saveConfigPatch({ codex: { enabled: true, max_per_day: 3 } })
+  assert.equal(saved.ok, true)
+  const summary = rt.vmSummaryForPanel(codexVm, null, BASE_NOW)
+  assert.equal(summary.enabled, true)
+  assert.equal(summary.mode, 'inherit')
+  assert.equal(summary.auto_paused, false)
+  assert.equal(summary.daily_count, 0)
+  assert.equal(summary.max_per_day, 3)
+
+  const claudeVm = { id: 'vm-claude-1', platform: 'anthropic', family: 'claude' }
+  assert.equal(rt.vmSummaryForPanel(claudeVm, null, BASE_NOW), null)
+})

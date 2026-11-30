@@ -39,6 +39,7 @@ import {
   iqErrorText,
   iqStatusTone,
 } from './format'
+import { IqDualTimelines } from './iq-badge'
 import { IqPreviewDialog } from './iq-preview-dialog'
 import {
   gptIqConfigQueryOptions,
@@ -397,6 +398,8 @@ export function SlotIqControl({ vm }: { vm: Vm }) {
                 : '定时已关闭'}
         </span>
       </div>
+
+      <IqDualTimelines buckets={st.buckets_24h} history={st.history} />
 
       {st.last_reason ? (
         <div className='rounded bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground'>

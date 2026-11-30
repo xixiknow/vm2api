@@ -64,7 +64,7 @@ import { applyVmQuotaConfig, applyVmQuotaPolicy, vmQuotaOverrideOf, vmQuotaView 
 import { GATE_OPEN, gatePolicyFields, gateZone, quotaGateOf } from '../pool/quota-gate.mjs'
 import { guardUsageTier, inferClaudeTier } from '../pool/claude-tier.mjs'
 import { fableRequiresMaxEnabled, slotDeniesFableForPlan } from '../pool/slot-model-gate.mjs'
-import { listQuotaFromHeaders, isOfficialWindowLimited } from '../pool/quota-window.mjs'
+import { listQuotaFromHeaders, isOfficialWindowLimited, parseResetMs } from '../pool/quota-window.mjs'
 import { lastClosedWindow } from '../pool/window-history.mjs'
 import { hardBlockOf } from '../pool/rate-limit-service.mjs'
 import { kernelFaults } from '../transport/rust-kernel-client.mjs'
@@ -939,6 +939,7 @@ export async function buildVmList({
   supplierTagStore = null,
   bypass = false,
   gptIq = null,
+  autoReset = null,
 } = {}) {
   const active = getActiveVmId(cfg.paths.project)
   const pool = poolScheduler?.snapshot?.() || {}
@@ -990,6 +991,20 @@ export async function buildVmList({
       } catch {}
     }
   }
+  if (autoReset?.vmSummaryForPanel) {
+    let globalAutoResetCfg = null
+    try {
+      globalAutoResetCfg = autoReset.readConfig?.() || null
+    } catch {}
+    const nowMs = Date.now()
+    for (const vm of vms) {
+      if (!isCodexVm(vm)) continue
+      try {
+        const ar = autoReset.vmSummaryForPanel(vm, globalAutoResetCfg, nowMs)
+        if (ar) vm.auto_reset = ar
+      } catch {}
+    }
+  }
   return ok({
     items: vms,
     active_vm: active,
@@ -1017,6 +1032,7 @@ export async function buildVmDetail({
   role = 'admin',
   bypass = false,
   gptIq = null,
+  autoReset = null,
 }) {
   const vm = getVm(cfg.paths.project, id)
   if (!vm) {
@@ -1070,6 +1086,12 @@ export async function buildVmDetail({
     try {
       const iq = gptIq.vmSummaryForPanel(summary)
       if (iq) summary.iq_check = iq
+    } catch {}
+  }
+  if (gpt && autoReset?.vmSummaryForPanel) {
+    try {
+      const ar = autoReset.vmSummaryForPanel(summary)
+      if (ar) summary.auto_reset = ar
     } catch {}
   }
   if (billing?.lifetime_accounts) {
@@ -1973,9 +1995,9 @@ function quotaObservations(u) {
   }
 }
 
-export function quotaFromAccount(acc, quotaConfig) {
+export function quotaFromAccount(acc, quotaConfig, { now = Date.now() } = {}) {
   const u = acc?.unified || {}
-  const listed = listQuotaFromHeaders(u)
+  const listed = listQuotaFromHeaders(u, { now })
   const sonnet = u.seven_day_sonnet || {}
   const oi =
     listed.utilization_7d_oi != null || listed.status_7d_oi || listed.reset_7d_oi
@@ -1985,24 +2007,32 @@ export function quotaFromAccount(acc, quotaConfig) {
   const extra = u.extra_usage || null
   const o5 = u.official?.['5h'] || u['5h'] || {}
   const o7 = u.official?.['7d'] || u['7d'] || {}
-  const o5Limited = isOfficialWindowLimited(o5)
-  const o7Limited = isOfficialWindowLimited(o7)
+  const o5ResetMs = parseResetMs(o5.reset)
+  const o7ResetMs = parseResetMs(o7.reset)
+  const o5Elapsed = Number.isFinite(o5ResetMs) && o5ResetMs <= now
+  const o7Elapsed = Number.isFinite(o7ResetMs) && o7ResetMs <= now
+  const o5Limited = isOfficialWindowLimited(o5, { now })
+  const o7Limited = isOfficialWindowLimited(o7, { now })
   const effectiveU5 = o5Limited
     ? 1.0
     : listed.utilization_5h != null
       ? listed.utilization_5h
-      : o5.utilization != null
-        ? Number(o5.utilization)
-        : null
+      : o5Elapsed
+        ? 0
+        : o5.utilization != null
+          ? Number(o5.utilization)
+          : null
   const effectiveU7 = o7Limited
     ? 1.0
     : listed.utilization_7d != null
       ? listed.utilization_7d
-      : o7.utilization != null
-        ? Number(o7.utilization)
-        : null
-  const effectiveStatus5 = o5Limited ? 'rejected' : listed.status_5h || o5.status || null
-  const effectiveStatus7 = o7Limited ? 'rejected' : listed.status_7d || o7.status || null
+      : o7Elapsed
+        ? 0
+        : o7.utilization != null
+          ? Number(o7.utilization)
+          : null
+  const effectiveStatus5 = o5Limited ? 'rejected' : listed.status_5h || (o5Elapsed ? 'active' : o5.status || null)
+  const effectiveStatus7 = o7Limited ? 'rejected' : listed.status_7d || (o7Elapsed ? 'active' : o7.status || null)
   const q = {
     quota_observations: quotaObservations(u),
     utilization_5h: effectiveU5,

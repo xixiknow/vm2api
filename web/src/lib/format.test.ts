@@ -34,6 +34,39 @@ describe('usedPctOf', () => {
       40
     )
   })
+
+  it('returns 0 when Codex window is marked expired or reset_at passed now', () => {
+    const now = Date.parse('2026-11-30T12:00:00Z')
+    expect(
+      usedPctOf(
+        {
+          utilization_5h: 0.98,
+          codex_usage: {
+            windows: [{ id: '5h', used_percent: 98, expired: true }],
+          },
+        },
+        '5h'
+      )
+    ).toBe(0)
+    expect(
+      usedPctOf(
+        {
+          utilization_5h: 0.98,
+          codex_usage: {
+            windows: [
+              {
+                id: '5h',
+                used_percent: 98,
+                reset_at: new Date(now - 60_000).toISOString(),
+              },
+            ],
+          },
+        },
+        '5h',
+        now
+      )
+    ).toBe(0)
+  })
 })
 
 describe('pct', () => {

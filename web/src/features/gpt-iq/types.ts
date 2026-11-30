@@ -90,6 +90,8 @@ export type GptIqVmSummary = {
   has_artifact: boolean
   stale_24h: boolean
   consecutive_degraded: number
+  history_count?: number
+  recent_outcomes?: GptIqStatus[]
   summary_24h: GptIqSummary24h
 }
 

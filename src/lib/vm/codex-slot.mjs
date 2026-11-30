@@ -14,6 +14,7 @@ import {
 import { openaiClaimsFromIdToken, openaiIdentityFromOauthTokens } from '../oauth/openai-jwt.mjs'
 import { applyUnschedulable } from '../pool/schedule-state.mjs'
 import { buildCodexRuntimeFromVm, getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
+import { buildCodexQuotaLivePatch, emitPanelVmLive } from '../admin/panel-live-events.mjs'
 
 export { isCodexVm }
 
@@ -514,7 +515,7 @@ export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredi
   vm.codex = vm.codex && typeof vm.codex === 'object' ? { ...vm.codex } : {}
   if (extra && typeof extra === 'object') {
     vm.codex.extra = { ...(vm.codex.extra || {}), ...extra }
-    vm.codex.usage = buildCodexUsageView(extraToCodexSnapshot(vm.codex.extra))
+    vm.codex.usage = buildCodexUsageView(extraToCodexSnapshot(vm.codex.extra), stampNow)
   }
   if (credits) vm.codex.credits = credits
   if (extra && typeof extra === 'object') {
@@ -553,6 +554,7 @@ export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredi
       store.put(vmId, buildCodexRuntimeFromVm(vm, { now: stampNow }), { critical: true, now: stampNow })
     }
   }
+  emitPanelVmLive(vmId, buildCodexQuotaLivePatch(vm, stampNow))
   return vm
 }
 

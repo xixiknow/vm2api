@@ -10,7 +10,8 @@ import { Button } from '@/components/ui/button'
 import { PlatformChip } from '@/components/platform-chip'
 import { zoneOf, type VmZoneFilter } from '@/features/vm/vm-rack-model'
 
-export { VmTable } from './vm-list-table'
+// fork：列表视图换成改版表格（features/slot-list）；上游表格仍在 ./vm-list-table。
+export { SlotListTable as VmTable } from '@/features/slot-list/slot-list-table'
 
 export type VmSortKey =
   'name' | 'today' | 'cache' | 'remain' | 'status' | 'cost7' | 'total'

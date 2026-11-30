@@ -11,6 +11,7 @@
  * and auto-pauses after consecutive redemption failures.
  */
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
+import { emitPanelVmLive } from '../admin/panel-live-events.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
 import { clearOpenAIAccountHold, openAIAccountHold, wakeOpenAIWaiter } from '../pool/openai-account-runtime.mjs'
@@ -266,6 +267,7 @@ export function createAutoResetRuntime({
         }
         store.appendEvent(event)
         log({ event: 'auto_reset_redeemed', ...event })
+        emitAutoResetSummary(vmId)
         return { vm_id: vmId, action: 'redeemed', ...event }
       }
 
@@ -304,6 +306,7 @@ export function createAutoResetRuntime({
       }
       store.appendEvent(failEvent)
       log({ event: 'auto_reset_failed', ...failEvent })
+      emitAutoResetSummary(vmId)
       return { vm_id: vmId, action: 'failed', error: errCode, paused }
     } finally {
       inFlight.delete(vmId)
@@ -466,17 +469,72 @@ export function createAutoResetRuntime({
     }
   }
 
+  function vmSummaryForPanel(vm, globalCfg = null, t = now()) {
+    const target = typeof vm === 'string' ? lookupVm(vm) : vm
+    if (!target?.id || !isCodexVm(target)) return null
+    const cfg = globalCfg || store.readConfig()
+    const record = store.getSlot(target.id)
+    const effective = resolveEffectiveCodexPolicy(cfg, record)
+    const state = publicSlotState(record.state)
+    const rescuePreview = previewCodexExpiryRescue({
+      vm: target,
+      effective,
+      rateSamples: record.state.rate_samples,
+      now: t,
+    })
+    return {
+      enabled: effective.enabled === true,
+      mode: record.mode,
+      has_overrides: effective.has_overrides === true,
+      auto_paused: state.auto_paused === true,
+      paused_reason: state.paused_reason || null,
+      daily_count: Number(state.daily_count) || 0,
+      max_per_day: Number(effective.max_per_day) || 0,
+      last_reset_at: state.last_reset_at || null,
+      last_result: state.last_result || null,
+      should_rescue: rescuePreview?.should_rescue === true,
+    }
+  }
+
+  function emitAutoResetSummary(vmId = null) {
+    const t = now()
+    const cfg = store.readConfig()
+    if (vmId) {
+      const target = lookupVm(vmId)
+      if (!target || !isCodexVm(target)) return
+      emitPanelVmLive(vmId, { auto_reset: vmSummaryForPanel(target, cfg, t) })
+      return
+    }
+    for (const vm of listAllVms() || []) {
+      if (!vm?.id || !isCodexVm(vm)) continue
+      emitPanelVmLive(vm.id, { auto_reset: vmSummaryForPanel(vm, cfg, t) })
+    }
+  }
+
   const runtime = {
     store,
     tick,
     nudge,
     onQuotaObserved,
     slotView,
+    vmSummaryForPanel,
     listSlotSummaries,
     readConfig: () => store.readConfig(),
-    saveConfigPatch: (patch) => store.saveConfigPatch(patch),
-    saveSlotPatch: (vmId, patch) => store.saveSlotPatch(vmId, patch),
-    resetSlotOverride: (vmId) => store.resetSlotOverride(vmId),
+    saveConfigPatch: (patch) => {
+      const res = store.saveConfigPatch(patch)
+      if (res?.ok) emitAutoResetSummary(null)
+      return res
+    },
+    saveSlotPatch: (vmId, patch) => {
+      const res = store.saveSlotPatch(vmId, patch)
+      if (res?.ok) emitAutoResetSummary(vmId)
+      return res
+    },
+    resetSlotOverride: (vmId) => {
+      const res = store.resetSlotOverride(vmId)
+      if (res?.ok) emitAutoResetSummary(vmId)
+      return res
+    },
     listEvents: () => store.listEvents(),
     isCodexSlot: (vmId) => {
       const vm = lookupVm(vmId)

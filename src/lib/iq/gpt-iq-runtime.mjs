@@ -12,6 +12,7 @@
  *   manual re-checks (pinned `x-kin-vm` bypasses `schedulable=false`) and one-click unisolate.
  */
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
+import { emitPanelVmLive } from '../admin/panel-live-events.mjs'
 import { expiresAtToMs } from '../oauth/oauth-credentials.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
@@ -201,7 +202,7 @@ export function createGptIqRuntime({
     return buildVmIqSummary(record, effective, { running, isolated, nextRunAt, now: t })
   }
 
-  function refreshSummaryCache(vmId = null) {
+  function refreshSummaryCache(vmId = null, { broadcast = false } = {}) {
     const globalCfg = store.readConfig()
     const t = now()
     if (vmId) {
@@ -209,6 +210,7 @@ export function createGptIqRuntime({
       const summary = computeSummaryForVm(vm, globalCfg, t)
       if (summary) summaryCache.set(vmId, summary)
       else summaryCache.delete(vmId)
+      if (broadcast) emitPanelVmLive(vmId, { iq_check: summary || null })
       return summary
     }
     summaryCache.clear()
@@ -216,6 +218,7 @@ export function createGptIqRuntime({
       if (!vm?.id || !isCodexVm(vm)) continue
       const summary = computeSummaryForVm(vm, globalCfg, t)
       if (summary) summaryCache.set(vm.id, summary)
+      if (broadcast) emitPanelVmLive(vm.id, { iq_check: summary || null })
     }
     return null
   }
@@ -285,7 +288,7 @@ export function createGptIqRuntime({
       promise: null,
     }
     activeRuns.set(vmId, runEntry)
-    refreshSummaryCache(vmId)
+    refreshSummaryCache(vmId, { broadcast: true })
 
     const bridgeBaseUrl = `${cbRes.url}/api/manxue-bridge/${ticket.nonce}`
     let createdId = null
@@ -512,7 +515,7 @@ export function createGptIqRuntime({
     } finally {
       bridge.revokeTicket(ticket.nonce)
       activeRuns.delete(vmId)
-      refreshSummaryCache(vmId)
+      refreshSummaryCache(vmId, { broadcast: true })
       if (!stopped) pumpQueue()
     }
   }
@@ -699,7 +702,7 @@ export function createGptIqRuntime({
       reason: '操作员解除测智降智隔离',
       at: iso,
     })
-    refreshSummaryCache(vmId)
+    refreshSummaryCache(vmId, { broadcast: true })
     return { ok: true, cleared: Boolean(cleared), view: slotView(vmId) }
   }
 
@@ -805,19 +808,19 @@ export function createGptIqRuntime({
 
   function saveConfigPatch(body) {
     const res = store.saveConfigPatch(body)
-    if (res.ok) refreshSummaryCache()
+    if (res.ok) refreshSummaryCache(null, { broadcast: true })
     return res
   }
 
   function saveSlotPatch(vmId, body) {
     const res = store.saveSlotPatch(vmId, body)
-    if (res.ok) refreshSummaryCache(vmId)
+    if (res.ok) refreshSummaryCache(vmId, { broadcast: true })
     return res
   }
 
   function resetSlotOverride(vmId) {
     const res = store.resetSlotOverride(vmId)
-    if (res.ok) refreshSummaryCache(vmId)
+    if (res.ok) refreshSummaryCache(vmId, { broadcast: true })
     return res
   }
 

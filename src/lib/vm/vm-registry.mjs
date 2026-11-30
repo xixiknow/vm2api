@@ -51,6 +51,7 @@ import {
 import { summarizeCodexSlot } from './codex-slot.mjs'
 import { evaluateCodexQuotaSchedule } from '../pool/codex-slot-pool.mjs'
 import { buildCodexRuntimeFromVm, getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
+import { buildCodexQuotaLivePatch, emitPanelVmLive } from '../admin/panel-live-events.mjs'
 import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { runtimeKind } from './runtime-kind.mjs'
 import { hasBoundExit } from './egress.mjs'
@@ -332,7 +333,7 @@ export function persistCodexUsage(
     else delete merged.codex_limited_until
   }
   vm.codex.extra = merged
-  vm.codex.usage = buildCodexUsageView(extraToCodexSnapshot(merged))
+  vm.codex.usage = buildCodexUsageView(extraToCodexSnapshot(merged), now)
   const q = vm.codex.usage.quota || {}
   vm.codex.window_history = rollWindowHistory(
     vm.codex.window_history,
@@ -360,7 +361,9 @@ export function persistCodexUsage(
   }
   syncCodexQuotaSchedule(projectRoot, vm, { now, policy })
   const latest = getVm(projectRoot, vmId) || vm
-  return store ? store.mergeVm(latest) : latest
+  const mergedOut = store ? store.mergeVm(latest) : latest
+  emitPanelVmLive(vmId, buildCodexQuotaLivePatch(mergedOut, now))
+  return mergedOut
 }
 
 /**

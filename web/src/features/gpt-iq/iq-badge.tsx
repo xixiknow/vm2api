@@ -17,6 +17,7 @@ import {
 import { StatusMark } from '@/components/status-mark'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import {
+  buildRecentIqSlots,
   fmtDurationSec,
   formatIq24hLine,
   IQ_BENCHMARK_LABELS,
@@ -25,9 +26,12 @@ import {
   IQ_SKIP_REASON_LABELS,
   iqBucketState,
   iqErrorText,
+  iqOutcomeState,
   iqPillVisual,
   iqStatusTone,
+  RECENT_IQ_RUNS,
   shouldShowIqBadge,
+  type IqPillVisual,
 } from './format'
 import { IqPreviewDialog } from './iq-preview-dialog'
 import {
@@ -36,6 +40,11 @@ import {
   gptIqSlotsQueryOptions,
   vmIqCheckQueryOptions,
 } from './queries'
+import type {
+  GptIqBuckets24h,
+  GptIqHistoryItem,
+  GptIqStatus,
+} from './types'
 
 const PILL_CLS = {
   ok: 'border-[color:var(--status-ok-solid)]/35 bg-[color:var(--status-ok-solid)]/12 text-[color:var(--status-ok)]',
@@ -48,15 +57,43 @@ const PILL_CLS = {
 } as const
 
 /**
- * Compact inline IQ status pill placed inside the `健康 · 24h` table cell for GPT slots.
+ * Compact inline IQ status pill for GPT slots (used in dedicated list column, rack cards, etc.).
  * Clicking opens the latest preview artifact when available (stopping row expand propagation).
  */
-export function IqHealthPill({ vm }: { vm: Vm }) {
+export function IqHealthPill({
+  vm,
+  className,
+  showWhenIdle = false,
+}: {
+  vm: Vm
+  className?: string
+  /** 独立「测智」列中，未开启且从未测过的 GPT 槽也展示安静的「未开」占位。 */
+  showWhenIdle?: boolean
+}) {
   const [previewOpen, setPreviewOpen] = useState(false)
   const iq = vm.iq_check
-  if (!isCodexVm(vm) || !iq || !shouldShowIqBadge(iq)) return null
+  if (!isCodexVm(vm)) return null
+  if (!iq) {
+    if (!showWhenIdle) return null
+    return (
+      <span
+        className={cn(
+          'inline-flex h-[18px] shrink-0 items-center rounded border px-1.5 text-[10.5px] leading-none font-medium whitespace-nowrap',
+          PILL_CLS.none,
+          className
+        )}
+        title='尚未加载或未开启 GPT 测智'
+      >
+        未测
+      </span>
+    )
+  }
+  const active = shouldShowIqBadge(iq)
+  if (!active && !showWhenIdle) return null
 
-  const visual = iqPillVisual(iq)
+  const visual: IqPillVisual = active
+    ? iqPillVisual(iq)
+    : { text: '未开', tone: 'none' }
   const canPreview = iq.has_artifact
 
   const pillContent = (
@@ -71,10 +108,12 @@ export function IqHealthPill({ vm }: { vm: Vm }) {
   )
 
   const pillClass = cn(
-    'ml-auto inline-flex h-[18px] shrink-0 items-center gap-1 rounded border px-1.5 text-[10.5px] leading-none font-medium whitespace-nowrap transition-opacity',
+    'inline-flex h-[18px] shrink-0 items-center gap-1 rounded border px-1.5 text-[10.5px] leading-none font-medium whitespace-nowrap transition-opacity',
+    !className && 'ml-auto',
     PILL_CLS[visual.tone],
     visual.muted && 'opacity-60',
-    canPreview && 'cursor-pointer hover:brightness-110'
+    canPreview && 'cursor-pointer hover:brightness-110',
+    className
   )
 
   return (
@@ -150,9 +189,176 @@ export function IqHealthPill({ vm }: { vm: Vm }) {
   )
 }
 
+const MINI_RECENT_SLOTS = 12
+
+/** 列表独立「测智」列第二行的迷你近 12 次逐次色彩条（左补空位、右最新）。 */
+export function IqMiniRecentStrip({
+  outcomes,
+  className,
+}: {
+  outcomes?: readonly GptIqStatus[] | null
+  className?: string
+}) {
+  const list = Array.isArray(outcomes) ? outcomes.slice(-MINI_RECENT_SLOTS) : []
+  const pad = Math.max(0, MINI_RECENT_SLOTS - list.length)
+  return (
+    <span
+      role='img'
+      aria-label={`近 ${MINI_RECENT_SLOTS} 次测智结果（已有 ${list.length} 次）`}
+      className={cn('grid h-1.5 w-full min-w-0 gap-px', className)}
+      style={{
+        gridTemplateColumns: `repeat(${MINI_RECENT_SLOTS}, minmax(0, 1fr))`,
+      }}
+    >
+      {Array.from({ length: pad }, (_, i) => (
+        <i
+          key={`pad-${i}`}
+          className='block rounded-[1px]'
+          style={{ backgroundColor: IQ_BUCKET_BG.none }}
+        />
+      ))}
+      {list.map((st, idx) => (
+        <i
+          key={`run-${idx}`}
+          className='block rounded-[1px]'
+          style={{ backgroundColor: IQ_BUCKET_BG[iqOutcomeState(st)] }}
+        />
+      ))}
+    </span>
+  )
+}
+
+function formatRecentRunTitle(item: GptIqHistoryItem, fromLatest: number) {
+  const seqLabel = fromLatest === 1 ? '最近一次' : `倒数第 ${fromLatest} 次`
+  const tone = iqStatusTone(item.status, {
+    isolated: item.isolated,
+    referenceOnly: item.reference_only,
+  })
+  const parts = [
+    seqLabel,
+    fmtResetClock(item.at) || fmtExpiresAt(item.at),
+    tone.text,
+    `${IQ_BENCHMARK_LABELS[item.benchmark]} · ${item.model}`,
+    item.duration_ms != null ? fmtDurationSec(item.duration_ms) : null,
+    item.trigger === 'manual' ? '手动' : '定时',
+    item.reason || item.error || null,
+  ].filter(Boolean)
+  return parts.join(' · ')
+}
+
 /**
- * 24-hour IQ check section embedded inside the expanded `VmRowDetail -> HealthCard`
- * for GPT (Codex) slots.
+ * 24 小时分桶色彩条 + 近 48 次逐次色彩条（均为固定 48 列 CSS Grid，总长度与单格宽度严格一致）。
+ */
+export function IqDualTimelines({
+  buckets,
+  history,
+  className,
+}: {
+  buckets?: GptIqBuckets24h | null
+  history?: readonly GptIqHistoryItem[] | null
+  className?: string
+}) {
+  const startMs = buckets ? Date.parse(buckets.start) : 0
+  const slotMin = buckets?.slot_min ?? 30
+  const bucketList = buckets?.buckets ?? []
+  const recent = buildRecentIqSlots(history, RECENT_IQ_RUNS)
+
+  return (
+    <div className={cn('space-y-2', className)}>
+      {bucketList.length > 0 ? (
+        <div className='space-y-1'>
+          <div className='flex items-center justify-between gap-2 text-[10.5px] text-muted-foreground'>
+            <span>近 24h（每 {slotMin}m）</span>
+            <span className='font-mono tabular-nums'>
+              满血 {fmtNum(buckets?.normal ?? 0)} / 降智{' '}
+              <b
+                className={cn(
+                  (buckets?.degraded ?? 0) > 0 &&
+                    'text-[color:var(--status-bad)]'
+                )}
+              >
+                {fmtNum(buckets?.degraded ?? 0)}
+              </b>{' '}
+              / 异常 {fmtNum(buckets?.error ?? 0)}
+            </span>
+          </div>
+          <div
+            className='grid h-3.5 w-full gap-px'
+            style={{
+              gridTemplateColumns: `repeat(${bucketList.length}, minmax(0, 1fr))`,
+            }}
+            aria-label='近 24 小时测智时间线'
+          >
+            {bucketList.map((tuple, idx) => {
+              const st = iqBucketState(tuple)
+              const [n, d, u, e] = tuple
+              const tLabel = startMs
+                ? fmtResetClock(
+                    new Date(startMs + idx * slotMin * 60_000).toISOString()
+                  ) || ''
+                : ''
+              const countText =
+                n + d + u + e > 0
+                  ? `满血 ${n} / 降智 ${d} / 未知 ${u} / 异常 ${e}`
+                  : IQ_BUCKET_LABEL[st]
+              return (
+                <span
+                  key={idx}
+                  className='block h-full rounded-[2px]'
+                  style={{ backgroundColor: IQ_BUCKET_BG[st] }}
+                  title={`${tLabel} · ${countText}`}
+                />
+              )
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      <div className='space-y-1'>
+        <div className='flex items-center justify-between gap-2 text-[10.5px] text-muted-foreground'>
+          <span>
+            近 {recent.capacity} 次（已有 {fmtNum(recent.total)} 次）
+          </span>
+          <span className='font-mono tabular-nums'>
+            满血 {fmtNum(recent.normal)} / 降智{' '}
+            <b
+              className={cn(
+                recent.degraded > 0 && 'text-[color:var(--status-bad)]'
+              )}
+            >
+              {fmtNum(recent.degraded)}
+            </b>{' '}
+            / 异常 {fmtNum(recent.error)}
+          </span>
+        </div>
+        <div
+          className='grid h-3.5 w-full gap-px'
+          style={{
+            gridTemplateColumns: `repeat(${recent.capacity}, minmax(0, 1fr))`,
+          }}
+          aria-label={`近 ${recent.capacity} 次测智结果时间线`}
+        >
+          {recent.slots.map((slot, idx) => (
+            <span
+              key={slot.item ? `${slot.item.at}-${idx}` : `empty-${idx}`}
+              className='block h-full rounded-[2px]'
+              style={{ backgroundColor: IQ_BUCKET_BG[slot.state] }}
+              title={
+                slot.item && slot.fromLatest != null
+                  ? formatRecentRunTitle(slot.item, slot.fromLatest)
+                  : IQ_BUCKET_LABEL.none
+              }
+            />
+          ))}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * 24-hour + recent-48-runs IQ check section embedded inside the expanded
+ * `VmRowDetail -> HealthCard` for GPT (Codex) slots.
  */
 export function IqTimeline24h({ vm }: { vm: Vm }) {
   const qc = useQueryClient()
@@ -205,8 +411,7 @@ export function IqTimeline24h({ vm }: { vm: Vm }) {
   if (!summary) return null
 
   const buckets = view?.state.buckets_24h
-  const startMs = buckets ? Date.parse(buckets.start) : 0
-  const slotMin = buckets?.slot_min ?? 30
+  const history = view?.state.history
   const tone = iqStatusTone(summary.status, {
     running: summary.running,
     isolated: summary.isolated,
@@ -215,9 +420,9 @@ export function IqTimeline24h({ vm }: { vm: Vm }) {
 
   return (
     <div className='mt-3 border-t pt-2.5'>
-      <div className='mb-1.5 flex flex-wrap items-center justify-between gap-2'>
+      <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         <div className='flex items-center gap-1.5 text-[11px] font-medium'>
-          <span>测智 · 24h</span>
+          <span>测智 · 24h / 近 {RECENT_IQ_RUNS} 次</span>
           <StatusMark tone={tone} variant='pill' />
           <span className='font-mono text-[10.5px] font-normal text-muted-foreground'>
             {IQ_BENCHMARK_LABELS[summary.benchmark]} · {summary.model} · 每{' '}
@@ -268,45 +473,9 @@ export function IqTimeline24h({ vm }: { vm: Vm }) {
         </div>
       </div>
 
-      {buckets ? (
-        <div className='flex h-3.5 gap-px' aria-label='近 24 小时测智时间线'>
-          {buckets.buckets.map((tuple, idx) => {
-            const st = iqBucketState(tuple)
-            const [n, d, u, e] = tuple
-            const tLabel = startMs
-              ? fmtResetClock(
-                  new Date(startMs + idx * slotMin * 60_000).toISOString()
-                ) || ''
-              : ''
-            const countText =
-              n + d + u + e > 0
-                ? `满血 ${n} / 降智 ${d} / 未知 ${u} / 异常 ${e}`
-                : IQ_BUCKET_LABEL[st]
-            return (
-              <span
-                key={idx}
-                className='flex-1 rounded-[2px]'
-                style={{ backgroundColor: IQ_BUCKET_BG[st] }}
-                title={`${tLabel} · ${countText}`}
-              />
-            )
-          })}
-        </div>
-      ) : null}
+      {view ? <IqDualTimelines buckets={buckets} history={history} /> : null}
 
       <div className='mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground'>
-        <span className='font-mono tabular-nums'>
-          24h 满血 {fmtNum(summary.summary_24h.normal)} / 降智{' '}
-          <b
-            className={cn(
-              summary.summary_24h.degraded > 0 &&
-                'text-[color:var(--status-bad)]'
-            )}
-          >
-            {fmtNum(summary.summary_24h.degraded)}
-          </b>{' '}
-          / 异常 {fmtNum(summary.summary_24h.error)}
-        </span>
         <span>
           {summary.last_checked_at
             ? `上次 ${fmtAgo(summary.last_checked_at) || fmtExpiresAt(summary.last_checked_at)}`

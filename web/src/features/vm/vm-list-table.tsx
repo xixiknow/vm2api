@@ -95,7 +95,7 @@ import { schedulingPriorityTextClass } from '@/features/vm/vm-type-visual'
 import { windowTiming } from '@/features/vm/window-timing'
 
 /** 行内点到这些元素时不切换展开。 */
-const ROW_INTERACTIVE =
+export const ROW_INTERACTIVE =
   'button, a, input, select, textarea, label, [role="switch"], [role="checkbox"], [role="menuitem"], [data-row-stop]'
 
 /**
@@ -133,7 +133,7 @@ const STATE_ICON_FG: Partial<Record<ScheduleStateLabel, string>> = {
   开: 'text-[color:var(--status-ok)]',
 }
 
-function geminiSchedSummary(vm: Vm): {
+export function geminiSchedSummary(vm: Vm): {
   text: string | null
   title: string
   warn: boolean
@@ -421,7 +421,7 @@ function QuotaCell({
 }
 
 /** 一行需要的数字，排序与渲染共用。 */
-type RowData = {
+export type RowData = {
   vm: Vm
   health: number | null
   hOk: number
@@ -438,7 +438,7 @@ type RowData = {
   total: number
 }
 
-function rowData(vm: Vm, accounts?: UsageAccountRow[]): RowData {
+export function rowData(vm: Vm, accounts?: UsageAccountRow[]): RowData {
   const [, d7, total] = vmCostLedger(vm, accounts)
   const week = vmWeekOutcome(vm, accounts)
   const win: RowData['win'] = {}
@@ -464,7 +464,7 @@ function rowData(vm: Vm, accounts?: UsageAccountRow[]): RowData {
   }
 }
 
-type SortKey =
+export type SortKey =
   | 'health'
   | '5h'
   | '7d'
@@ -478,7 +478,7 @@ type SortKey =
   | 'perReq'
   | 'total'
 
-const SORT_VALUE: Record<SortKey, (r: RowData) => number | null> = {
+export const SORT_VALUE: Record<SortKey, (r: RowData) => number | null> = {
   health: (r) => r.health,
   '5h': (r) => r.win['5h']?.pct ?? null,
   '7d': (r) => r.win['7d']?.pct ?? null,
@@ -495,7 +495,7 @@ const SORT_VALUE: Record<SortKey, (r: RowData) => number | null> = {
 }
 
 /** 健康默认升序（差的在前），其余默认降序。 */
-const ASC_FIRST: ReadonlySet<SortKey> = new Set(['health'])
+export const ASC_FIRST: ReadonlySet<SortKey> = new Set(['health'])
 
 type Col = {
   label: string
@@ -722,7 +722,7 @@ function ProdCell({ vm }: { vm: Vm }) {
   )
 }
 
-type Agg = {
+export type Agg = {
   n: number
   gemini: number
   ok: number
@@ -741,7 +741,7 @@ type Agg = {
   top: RowData | null
 }
 
-function aggregate(rows: RowData[]): Agg {
+export function aggregate(rows: RowData[]): Agg {
   const a: Agg = {
     n: rows.length,
     gemini: 0,
@@ -783,7 +783,7 @@ function aggregate(rows: RowData[]): Agg {
   return a
 }
 
-const aggPct = (a: Agg) => (a.req ? (a.ok / a.req) * 100 : null)
+export const aggPct = (a: Agg) => (a.req ? (a.ok / a.req) * 100 : null)
 
 /** 本机记住的列表开关。 */
 function useFlag(key: string, initial: boolean) {
@@ -827,7 +827,7 @@ function Kpi({
   )
 }
 
-function SummaryBar({ a }: { a: Agg }) {
+export function SummaryBar({ a }: { a: Agg }) {
   const pct = aggPct(a)
   const geminiZones = GEMINI_EVIDENCE_ZONES.filter((z) => a.by[z.key] > 0)
   return (
@@ -931,7 +931,7 @@ function SummaryBar({ a }: { a: Agg }) {
   )
 }
 
-function ToggleBtn({
+export function ToggleBtn({
   on,
   onClick,
   icon: Icon,

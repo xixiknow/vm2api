@@ -36,6 +36,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { StatusMark } from '@/components/status-mark'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
 import { meQueryOptions } from '@/features/auth/queries'
+import { IqHealthPill } from '@/features/gpt-iq/iq-badge'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import {
   SchedulableSwitch,
@@ -686,6 +687,7 @@ export const VmBlade = memo(function VmBlade({
           </span>
         ) : null}
         <div className='col-span-2 flex min-w-0 flex-wrap items-center gap-1.5 empty:hidden'>
+          <IqHealthPill vm={vm} className='ml-0' />
           <GeminiMockBadge vm={vm} />
           <SupplierBadge
             vm={vm}

@@ -242,3 +242,29 @@ test('codexQuotaPark enforces 100% cap on 24h windows and ignores 0-minute recor
   )
   assert.equal(bogusZero.limited, false)
 })
+
+test('buildCodexUsageView marks elapsed windows expired with null used_percent while preserving reset_at', () => {
+  const now = Date.parse('2026-11-30T12:00:00.000Z')
+  const pastReset = new Date(now - 5 * 60_000).toISOString()
+  const futureReset = new Date(now + 3 * 24 * 3600_000).toISOString()
+  const view = buildCodexUsageView(
+    {
+      codex_5h_used_percent: 100,
+      codex_5h_window_minutes: 300,
+      codex_5h_reset_at: pastReset,
+      codex_7d_used_percent: 45,
+      codex_7d_window_minutes: 10080,
+      codex_7d_reset_at: futureReset,
+    },
+    now,
+  )
+  const w5 = view.windows.find((w) => w.id === '5h')
+  const w7 = view.windows.find((w) => w.id === '7d')
+  assert.equal(w5.used_percent, null)
+  assert.equal(w5.expired, true)
+  assert.equal(w5.reset_at, pastReset)
+  assert.equal(view.quota.utilization_5h, null)
+  assert.equal(w7.used_percent, 45)
+  assert.equal(Boolean(w7.expired), false)
+  assert.equal(view.quota.utilization_7d, 0.45)
+})

@@ -1,5 +1,6 @@
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
+import { expiresAtToMs } from '@/lib/fable-status'
 import { usedPctOf } from '@/lib/format'
 import { windowProbed } from '@/lib/pool-quota'
 import { isCodexVm } from '@/lib/vm-kind'
@@ -146,6 +147,8 @@ export type WindowReadout = {
   note: string | null
   reset: unknown
   windowMinutes?: number | null
+  /** 仅在后端标记或按传入 now 判定已过重置时刻时置 true。 */
+  expired?: boolean
 }
 
 function clampCodexPercent(value: unknown): number | null {
@@ -153,6 +156,17 @@ function clampCodexPercent(value: unknown): number | null {
   const n = Number(value)
   if (!Number.isFinite(n)) return null
   return Math.max(0, Math.min(100, n))
+}
+
+function isCodexRowExpired(
+  row: { expired?: boolean; reset_at?: unknown } | undefined,
+  now?: number
+): boolean {
+  if (!row) return false
+  if (row.expired) return true
+  if (now == null || row.reset_at == null) return false
+  const ms = expiresAtToMs(row.reset_at)
+  return ms > 0 && ms <= now
 }
 
 function hasCustomCodexWindows(vm: Vm): boolean {
@@ -166,11 +180,11 @@ function hasCustomCodexWindows(vm: Vm): boolean {
 }
 
 /** 5H → 7D → Fable；Codex 若含非 5h/7d 实际周期（如 24h）则按实际窗口展示；Gemini API Key 无订阅窗口。 */
-export function vmWindows(vm: Vm): WindowReadout[] {
+export function vmWindows(vm: Vm, now?: number): WindowReadout[] {
   if (vm.gemini) {
     if (vm.gemini.auth_method === 'api_key') return []
     const probed = (w: '5h' | '7d') =>
-      vm.has_token && windowProbed(vm, w) ? usedPctOf(vm, w) : null
+      vm.has_token && windowProbed(vm, w, now) ? usedPctOf(vm, w, now) : null
     return [
       {
         key: '5h',
@@ -191,7 +205,9 @@ export function vmWindows(vm: Vm): WindowReadout[] {
   if (hasCustomCodexWindows(vm)) {
     return (vm.codex_usage?.windows || []).map((w) => {
       const id = String(w.id || w.label || 'window')
-      const pct = vm.has_token ? clampCodexPercent(w.used_percent) : null
+      const expired = isCodexRowExpired(w, now)
+      const pct =
+        vm.has_token && !expired ? clampCodexPercent(w.used_percent) : null
       return {
         key: id,
         label: String(w.label || id).toUpperCase(),
@@ -201,11 +217,19 @@ export function vmWindows(vm: Vm): WindowReadout[] {
           w.reset_at ??
           (id === '5h' ? vm.reset_5h : id === '7d' ? vm.reset_7d : null),
         windowMinutes: w.window_minutes ?? null,
+        ...(expired ? { expired: true } : null),
       }
     })
   }
+  const expiredFor = (w: '5h' | '7d') =>
+    isCodexRowExpired(
+      vm.codex_usage?.windows?.find((x) => x.id === w),
+      now
+    )
   const probed = (w: '5h' | '7d') =>
-    vm.has_token && windowProbed(vm, w) ? usedPctOf(vm, w) : null
+    vm.has_token && windowProbed(vm, w, now) ? usedPctOf(vm, w, now) : null
+  const expired5h = expiredFor('5h')
+  const expired7d = expiredFor('7d')
   const windows: WindowReadout[] = [
     {
       key: '5h',
@@ -213,6 +237,7 @@ export function vmWindows(vm: Vm): WindowReadout[] {
       pct: probed('5h'),
       note: null,
       reset: vm.reset_5h,
+      ...(expired5h ? { expired: true } : null),
     },
     {
       key: '7d',
@@ -220,6 +245,7 @@ export function vmWindows(vm: Vm): WindowReadout[] {
       pct: probed('7d'),
       note: null,
       reset: vm.reset_7d,
+      ...(expired7d ? { expired: true } : null),
     },
   ]
   const fable = fableRow(vm)
@@ -253,7 +279,7 @@ export function bladeState(vm: Vm): BladeState {
   }
   const anyCodex = Boolean(
     vm.codex_usage?.windows?.some(
-      (w) => clampCodexPercent(w.used_percent) != null
+      (w) => clampCodexPercent(w.used_percent) != null || w.expired
     )
   )
   if (!windowProbed(vm, '5h') && !windowProbed(vm, '7d') && !anyCodex)

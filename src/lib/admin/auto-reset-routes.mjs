@@ -6,6 +6,7 @@
  * before these handlers execute.
  */
 import { isValidVmId } from '../vm/vm-file.mjs'
+import { invalidatePanelCacheNow } from './panel-live-events.mjs'
 
 const PREFIX = '/api/panel/auto-reset'
 
@@ -64,6 +65,7 @@ export function createAutoResetRoutes({ runtime, json, readBody, ok }) {
         const saved = runtime.saveConfigPatch(body)
         if (!saved.ok) return fail(res, 400, saved.error)
         const { summary } = runtime.listSlotSummaries()
+        await invalidatePanelCacheNow(['panel'])
         return send(res, 200, ok({ config: saved.config, summary }))
       }
     }
@@ -91,6 +93,7 @@ export function createAutoResetRoutes({ runtime, json, readBody, ok }) {
       if (!body) return fail(res, 400, 'invalid_json')
       const saved = runtime.saveSlotPatch(vmId, body)
       if (!saved.ok) return fail(res, 400, saved.error)
+      await invalidatePanelCacheNow(['panel'])
       return send(res, 200, ok(runtime.slotView(vmId)))
     }
     if (m === 'DELETE') {
@@ -98,6 +101,7 @@ export function createAutoResetRoutes({ runtime, json, readBody, ok }) {
       if (!view) return fail(res, 404, 'vm_not_found')
       if (!view.eligible) return fail(res, 400, 'vm_not_codex')
       runtime.resetSlotOverride(vmId)
+      await invalidatePanelCacheNow(['panel'])
       return send(res, 200, ok(runtime.slotView(vmId)))
     }
     return fail(res, 404, 'not_found')

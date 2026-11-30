@@ -9,6 +9,7 @@ import {
   CheckSquare,
   LayoutGrid,
   List,
+  RefreshCw,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -65,7 +66,7 @@ import {
 import { FleetPulse } from '@/features/vm/fleet-pulse'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
-import { vmsListQueryOptions } from '@/features/vm/queries'
+import { fetchFreshVmsList, vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { VmActionsProvider } from '@/features/vm/vm-actions-provider'
 import { VmBatchBar } from '@/features/vm/vm-batch-bar'
@@ -204,6 +205,23 @@ export function VmListPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
   const [batchAction, setBatchAction] = useState<VmBatchAction | null>(null)
+  const [refreshingList, setRefreshingList] = useState(false)
+  const handleForceRefresh = async () => {
+    if (refreshingList) return
+    setRefreshingList(true)
+    try {
+      const fresh = await fetchFreshVmsList()
+      qc.setQueryData(vmsListQueryOptions().queryKey, fresh)
+      void qc.invalidateQueries({ queryKey: usageQueryOptions().queryKey })
+      if (isAdmin) {
+        void qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '刷新失败')
+    } finally {
+      setRefreshingList(false)
+    }
+  }
   const resetVm = useMutation({
     mutationFn: ({ id, mode }: { id: string; mode: 'keep' | 'traits' }) =>
       api(`/api/panel/vms/${encodeURIComponent(id)}/reset`, {
@@ -561,6 +579,18 @@ export function VmListPage() {
                 </span>
               </div>
             ) : null}
+            <Button
+              size='sm'
+              variant='outline'
+              disabled={refreshingList}
+              aria-label='强制刷新槽位与额度'
+              title='强制刷新槽位与额度（跳过服务端短缓存）'
+              onClick={() => void handleForceRefresh()}
+            >
+              <RefreshCw
+                className={cn('size-3.5', refreshingList && 'animate-spin')}
+              />
+            </Button>
             <Button
               size='sm'
               variant={view === 'list' ? 'default' : 'outline'}

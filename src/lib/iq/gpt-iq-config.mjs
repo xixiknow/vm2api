@@ -25,6 +25,7 @@ export const IQ_SLOT_MODES = Object.freeze(['inherit', 'enabled', 'disabled'])
 export const IQ_STATUSES = Object.freeze(['normal', 'degraded', 'unknown', 'error'])
 
 export const MAX_IQ_HISTORY = 96
+export const SUMMARY_RECENT_IQ_LIMIT = 12
 export const MAX_IQ_EVENTS = 100
 export const IQ_BUCKET_MINUTES = 30
 export const IQ_BUCKET_MS = IQ_BUCKET_MINUTES * 60_000
@@ -522,6 +523,12 @@ export function buildVmIqSummary(
   const rollup = rollupBuckets24h(st.buckets_24h, now)
   const lastMs = st.last_checked_at ? Date.parse(st.last_checked_at) : 0
   const stale24h = lastMs > 0 ? now - lastMs > TWENTY_FOUR_HOURS_MS : false
+  const history = Array.isArray(st.history) ? st.history : []
+  // Oldest -> newest compact outcomes for list-row mini strip (<= 12 items).
+  const recentOutcomes = history
+    .slice(0, SUMMARY_RECENT_IQ_LIMIT)
+    .reverse()
+    .map((item) => (IQ_STATUSES.includes(item?.status) ? item.status : 'error'))
   return {
     enabled: effective.enabled,
     mode: effective.mode,
@@ -544,6 +551,8 @@ export function buildVmIqSummary(
     has_artifact: st.has_artifact === true,
     stale_24h: stale24h,
     consecutive_degraded: st.consecutive_degraded,
+    history_count: history.length,
+    recent_outcomes: recentOutcomes,
     summary_24h: {
       total: rollup.total,
       normal: rollup.normal,

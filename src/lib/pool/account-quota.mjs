@@ -12,6 +12,7 @@
 import { getDb, getPgPool, isDbOpen, resolveStoreDb, withTransaction } from '../db/database.mjs'
 import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
+import { buildClaudeQuotaLivePatch, emitPanelVmLive } from '../admin/panel-live-events.mjs'
 import { AccountsRepo, rowToAccount } from '../db/repos/accounts-repo.mjs'
 import { computeWeeklySplit, weeklySplitConfig } from './weekly-split.mjs'
 import {
@@ -1082,6 +1083,7 @@ export class AccountQuota {
     const saved = this.repo.save(acc)
     this._cacheResetGenerationsFromAccount(accountId, saved)
     this._lastWrittenWindow.delete(accountId)
+    emitPanelVmLive(saved?.vm_id || accountId, buildClaudeQuotaLivePatch(saved, nowMs))
     return { applied: true, replayed: !!replayed, windows: updatedWindows, account: saved }
   }
 
@@ -1327,6 +1329,9 @@ export class AccountQuota {
         u7: observed7.utilization,
         source: 'headers',
       })
+    }
+    if (sampled || exhausted || reconciledAny) {
+      emitPanelVmLive(saved?.vm_id || accountId, buildClaudeQuotaLivePatch(saved, nowMs))
     }
     return saved
   }
@@ -1638,6 +1643,9 @@ export class AccountQuota {
           : {}),
         ...(activeCalibratedBeforeMs != null ? { activeCalibratedBeforeMs } : {}),
       })
+    }
+    if (usageOk) {
+      emitPanelVmLive(saved?.vm_id || accountId, buildClaudeQuotaLivePatch(saved, nowMs))
     }
     if (typeof opts.onCalibration === 'function') {
       opts.onCalibration(syncResult.calibration)

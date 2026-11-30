@@ -1,12 +1,16 @@
 /**
  * Panel live stream: PoolScheduler 'change' events become throttled
- * `event: seats` frames (seats, queues, live requests per VM) and ProxyPool
- * 'change' events become `event: proxy` frames (SOCKS5 health per bound VM).
+ * `event: seats` frames (seats, queues, live requests per VM), ProxyPool
+ * 'change' events become `event: proxy` frames (SOCKS5 health per bound VM),
+ * and `panel-live-events` updates become throttled `event: quota` frames
+ * (5H/7D windows, reset credits, IQ summary, auto-reset summary per VM).
  * The web client reads it with fetch + ReadableStream because EventSource
  * cannot send the panel Bearer token.
  */
+import { onPanelVmLive } from './panel-live-events.mjs'
 
 export const SEAT_STREAM_THROTTLE_MS = 250
+export const QUOTA_STREAM_THROTTLE_MS = 500
 export const SEAT_STREAM_PING_MS = 15_000
 
 /**
@@ -24,12 +28,15 @@ export function servePoolSeatStream({
   writeSSEHeaders,
   visibleVmIds = null,
   throttleMs = SEAT_STREAM_THROTTLE_MS,
+  quotaThrottleMs = QUOTA_STREAM_THROTTLE_MS,
   pingMs = SEAT_STREAM_PING_MS,
 }) {
   writeSSEHeaders(res)
   let scheduler = null
   let seatTimer = null
   let proxyTimer = null
+  let quotaTimer = null
+  const pendingQuota = new Map()
   let closed = false
 
   const scope = (byVm) => {
@@ -55,6 +62,15 @@ export function servePoolSeatStream({
     const frame = { proxies: scope(proxyPool.liveStatusByVm?.() || {}), ts: Date.now() }
     res.write(`event: proxy\ndata: ${JSON.stringify(frame)}\n\n`)
   }
+  const sendQuota = () => {
+    quotaTimer = null
+    if (closed || !pendingQuota.size) return
+    const batch = Object.fromEntries(pendingQuota)
+    pendingQuota.clear()
+    const scoped = scope(batch)
+    if (!Object.keys(scoped).length) return
+    res.write(`event: quota\ndata: ${JSON.stringify({ vms: scoped, ts: Date.now() })}\n\n`)
+  }
   // Both run inside acquire/release and probe paths: only arm a timer, never throw.
   const onSeatChange = () => {
     if (seatTimer || closed) return
@@ -63,6 +79,13 @@ export function servePoolSeatStream({
   const onProxyChange = () => {
     if (proxyTimer || closed) return
     proxyTimer = setTimeout(sendProxies, throttleMs)
+  }
+  const onVmLive = ({ vmId, patch }) => {
+    if (closed || !vmId || !patch) return
+    const prev = pendingQuota.get(vmId)
+    pendingQuota.set(vmId, prev ? { ...prev, ...patch } : { ...patch })
+    if (quotaTimer) return
+    quotaTimer = setTimeout(sendQuota, quotaThrottleMs)
   }
   const bind = () => {
     const next = getScheduler() || null
@@ -75,6 +98,7 @@ export function servePoolSeatStream({
 
   bind()
   proxyPool?.on?.('change', onProxyChange)
+  const offVmLive = onPanelVmLive(onVmLive)
   sendSeats()
   sendProxies()
   const ping = setInterval(() => {
@@ -88,9 +112,12 @@ export function servePoolSeatStream({
     closed = true
     clearTimeout(seatTimer)
     clearTimeout(proxyTimer)
+    clearTimeout(quotaTimer)
+    pendingQuota.clear()
     clearInterval(ping)
     scheduler?.off?.('change', onSeatChange)
     proxyPool?.off?.('change', onProxyChange)
+    offVmLive()
   }
   req.on('close', close)
   res.on('close', close)

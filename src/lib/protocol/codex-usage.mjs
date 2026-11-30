@@ -226,7 +226,9 @@ export function codexUnifiedForUsageProbe(viewOrExtra = {}) {
   const sampled = view.snapshot?.updated_at || null
   const byId = new Map(rows.map((w) => [String(w?.id || ''), w]))
   const window = (id) => {
-    const reset = byId.get(id)?.reset_at
+    const reset =
+      byId.get(id)?.reset_at ||
+      (id === '5h' ? view.limits?.reset_5h_at : id === '7d' ? view.limits?.reset_7d_at : null)
     return reset ? { reset } : null
   }
   return {
@@ -400,7 +402,7 @@ export function buildCodexUsageView(extraOrSnapshot = {}, now = Date.now()) {
   const limits = normalizeCodexLimits(snapshot)
   const quota = codexLimitsToQuota(limits, now)
   const hasNonStandardWindow = extracted.some((w) => w.id !== '5h' && w.id !== '7d')
-  const windows = hasNonStandardWindow
+  const rawWindows = hasNonStandardWindow
     ? extracted
     : [
         {
@@ -420,6 +422,18 @@ export function buildCodexUsageView(extraOrSnapshot = {}, now = Date.now()) {
           window_minutes: limits.window_7d_minutes,
         },
       ]
+  // Drop elapsed window percentages so panel/list meters never stay pinned at a
+  // closed window's stale 100%, while keeping `reset_at` intact for elapsed-reset
+  // detection (`codexUnifiedForUsageProbe`, `auto-reset-policy`).
+  const windows = rawWindows.map((w) => {
+    const expired = windowReadingExpired(w.reset_at, now)
+    if (!expired) return w
+    return {
+      ...w,
+      used_percent: null,
+      expired: true,
+    }
+  })
   return {
     snapshot,
     limits,

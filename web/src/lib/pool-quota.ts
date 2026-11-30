@@ -77,14 +77,22 @@ export function poolEligible(vm: Vm): boolean {
   return accountUsable(vm)
 }
 
-/** 该窗口有没有实测用量。缺省时 `usedPctOf` 回 0，不能当成「确认没用过」。 */
-export function windowProbed(vm: Vm, window: '5h' | '7d'): boolean {
-  return Boolean(
-    (window === '5h' ? vm.utilization_5h : vm.utilization_7d) != null ||
-    vm.codex_usage?.windows?.some(
-      (w) => w.id === window && w.used_percent != null
-    )
-  )
+/** 该窗口有没有实测用量。缺省或 Codex 读数已过期时 `usedPctOf` 回 0，不能当成「确认没用过」。 */
+export function windowProbed(
+  vm: Vm,
+  window: '5h' | '7d',
+  now?: number
+): boolean {
+  const codexHit = vm.codex_usage?.windows?.find((w) => w.id === window)
+  if (codexHit) {
+    if (codexHit.expired) return false
+    if (now != null && codexHit.reset_at != null) {
+      const ms = expiresAtToMs(codexHit.reset_at)
+      if (ms > 0 && ms <= now) return false
+    }
+    if (codexHit.used_percent != null) return true
+  }
+  return (window === '5h' ? vm.utilization_5h : vm.utilization_7d) != null
 }
 
 export function poolQuota(vms: Vm[]): {

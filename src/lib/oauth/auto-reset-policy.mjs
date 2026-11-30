@@ -98,7 +98,7 @@ export function extractRawCodexWindows(vm, now = Date.now()) {
   const extra = vm?.codex?.extra || vm?.codex_extra || null
   const view =
     extra && Object.keys(extra).length > 0
-      ? buildCodexUsageView(extraToCodexSnapshot(extra))
+      ? buildCodexUsageView(extraToCodexSnapshot(extra), now)
       : vm?.codex?.usage || vm?.codex_usage || null
   const rawList = Array.isArray(view?.windows) ? view.windows : []
   const windows = []

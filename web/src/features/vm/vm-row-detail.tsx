@@ -218,7 +218,7 @@ function HealthCard({ vm }: { vm: Vm }) {
 
 function WindowsCard({ vm, now }: { vm: Vm; now: number }) {
   const hasToken = Boolean(vm.has_token)
-  const windows = vmWindows(vm)
+  const windows = vmWindows(vm, now)
   const geminiGroups =
     vm.gemini?.auth_method === 'oauth'
       ? (vm.gemini.account?.quota_groups ?? [])

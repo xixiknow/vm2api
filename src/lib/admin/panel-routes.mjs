@@ -184,6 +184,7 @@ import {
   vmOwnerId,
 } from './resource-owner.mjs'
 import { servePoolSeatStream } from './pool-seat-stream.mjs'
+import { emitPanelVmLive, invalidatePanelCacheNow } from './panel-live-events.mjs'
 import { logsToCsv, logsToJsonl, validateLoggingRoutingPatch } from './request-log.mjs'
 import {
   listVms,
@@ -4153,6 +4154,7 @@ export function createPanelHandler(ctx) {
               supplierTagStore,
               bypass,
               gptIq: ctx.gptIq,
+              autoReset: ctx.autoReset,
             })
             if ((filterOwner || filterSupplier) && built?.data) {
               const matches = (v) => {
@@ -4173,7 +4175,7 @@ export function createPanelHandler(ctx) {
             }
             return built
           },
-          { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
+          { freshTtlMs: 1_500, ttlMs: 5_000, bypass },
         )
         return sendCachedJson(req, res, 200, payload)
       }
@@ -5143,6 +5145,7 @@ export function createPanelHandler(ctx) {
           role: ident.role,
           bypass,
           gptIq: ctx.gptIq,
+          autoReset: ctx.autoReset,
         })
         if (result.status) return json(res, result.status, result.body)
         return json(res, 200, result)
@@ -5682,6 +5685,7 @@ export function createPanelHandler(ctx) {
           accountQuota,
           forceReconcile,
         })
+        if (result.status < 400) await invalidatePanelCacheNow(['panel', 'overview'])
         return json(res, result.status, result.body)
       }
       // POST /api/panel/vms/:id/warmup — start (or restart) the ramp manually.
@@ -5777,12 +5781,14 @@ export function createPanelHandler(ctx) {
         try {
           ctx.autoReset?.invalidateNoCardBackoff?.(id)
         } catch {}
+        await invalidatePanelCacheNow(['panel', 'overview'])
         return json(res, 200, result)
       }
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/openai-quota\/reset$/.test(p)) {
         const id = p.split('/')[4]
         const result = await panel.buildOpenaiQuotaReset({ cfg, id, routingConfig: ctx.routingConfig })
         if (result.status) return json(res, result.status, result.body)
+        await invalidatePanelCacheNow(['panel', 'overview'])
         return json(res, 200, result)
       }
       if (
@@ -5802,6 +5808,10 @@ export function createPanelHandler(ctx) {
         const id = p.split('/')[4]
         const result = await panel.buildClaudeResetQuery({ cfg, id })
         if (result.status) return json(res, result.status, result.body)
+        if (result.data?.claude_reset_credits !== undefined) {
+          emitPanelVmLive(id, { claude_reset_credits: result.data.claude_reset_credits }, { invalidatePanel: false })
+        }
+        await invalidatePanelCacheNow(['panel', 'overview'])
         return json(res, 200, result)
       }
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/claude-reset\/redeem$/.test(p)) {
@@ -5824,6 +5834,10 @@ export function createPanelHandler(ctx) {
           card: body.card,
         })
         if (result.status) return json(res, result.status, result.body)
+        if (result.data?.claude_reset_credits !== undefined) {
+          emitPanelVmLive(id, { claude_reset_credits: result.data.claude_reset_credits }, { invalidatePanel: false })
+        }
+        await invalidatePanelCacheNow(['panel', 'overview'])
         return json(res, 200, result)
       }
 

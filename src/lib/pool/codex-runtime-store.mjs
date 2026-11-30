@@ -84,7 +84,7 @@ export function buildCodexRuntimeFromVm(vm, { accounts = null, now = Date.now() 
   const first = firstRaw ? enrichCodexAccountIdentity(firstRaw) : {}
   const codex = vm.codex && typeof vm.codex === 'object' ? vm.codex : {}
   const extra = codex.extra && typeof codex.extra === 'object' ? { ...codex.extra } : {}
-  const usage = buildCodexUsageView(Object.keys(extra).length ? extraToCodexSnapshot(extra) : codex.usage || {})
+  const usage = buildCodexUsageView(Object.keys(extra).length ? extraToCodexSnapshot(extra) : codex.usage || {}, now)
   const quota = usage?.quota || {}
   const limitedUntilMs = parseMs(extra.codex_limited_until)
   const tempUntilMs = parseMs(vm.temp_unschedulable_until ?? vm.claude?.temp_unschedulable_until)
