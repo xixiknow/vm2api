@@ -1,4 +1,6 @@
+import type { SupplierTag } from '@/features/afo/types'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
+import type { PoolBriefRef } from './panel-pools'
 import type { WindowEstimate } from './panel-pricing'
 
 /**
@@ -325,6 +327,9 @@ export type Vm = {
   gemini?: GeminiEnvironment
   name?: string
   owner_user_id?: string | null
+  supplier?: SupplierTag | null
+  supplier_id?: string | null
+  supplier_name?: string | null
   /** 所在集群节点；null / 缺省 = 本机。 */
   node_id?: string | null
   /** linux Docker 节点可切 CRAG；darwin 是 macOS 原生槽，不能切。 */
@@ -489,8 +494,6 @@ export type Vm = {
   resolved_inference_engine?: 'go' | 'rust' | null
   persona_preset?: string | null
   resolved_persona_preset?: string | null
-  /** CRAG v2 print only: official_full appends the caller tail; zero replaces. */
-  resolved_crag_print_persona?: 'official_full' | 'zero' | null
   dataplane?: 'wrap' | 'cc' | 'crag' | null
   resolved_dataplane?: 'wrap' | 'cc' | 'crag' | null
   crag_kernel_version?: 'legacy' | 'v2' | null
@@ -550,6 +553,8 @@ export type Vm = {
   schedule_level?: number
   /** 调度等级来源；缺失时按自动模式展示。 */
   schedule_level_mode?: 'auto' | 'manual'
+  /** 所属统一分组池列表（前端聚合或后端附带）。 */
+  pools?: PoolBriefRef[]
   /** 本槽工作时段；null / 缺省 = 24h 接单。窗口外不参与调度。 */
   active_hours?: VmActiveHours | null
   /** 工作时段实际使用的时区（自身钉住 → 槽位时区 → UTC）。 */
@@ -633,6 +638,14 @@ export type Vm = {
   sessions?: { active?: number; max?: number }
   session_active?: number
   session_max?: number
+  /** Warm-up ramp segment summary; null when the slot is not warming (codex rows are null). */
+  warmup?: {
+    phase: 'warming' | 'paused' | 'abnormal'
+    started_at: string
+    accumulated_minutes: number
+    target_rpm: number
+    last_fatal_at: string | null
+  } | null
   /** 预调度席位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
   seats_used?: number | null
   /** 席位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */

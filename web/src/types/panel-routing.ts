@@ -1,8 +1,7 @@
 import type { RuntimeType } from '@/types/panel-vm'
 
 /** `routing.compatibility.persona_preset`。PUT 严格匹配，不做别名归一化。 */
-export type PersonaPreset =
-  'official' | 'official_full' | 'zero' | 'custom' | 'official_303'
+export type PersonaPreset = 'official' | 'official_full' | 'zero' | 'custom'
 
 /** `routing.compatibility.overlay_preset`。`off` 没有模板体。 */
 export type OverlayPreset = 'off' | 'official' | 'minimal' | 'custom'
@@ -376,8 +375,16 @@ export type VmRoutingSmbios = {
   family: string
 }
 
+export type VmDefaultPlatform = 'anthropic' | 'openai'
+export type VmDefaultDataplane = 'wrap' | 'crag'
+
 export type VmRoutingConfig = {
+  default_platform: VmDefaultPlatform
+  default_dataplane: VmDefaultDataplane
   default_runtime: RuntimeType
+  default_kernel: string
+  default_region: string
+  default_locale: string
   memory: string
   vcpus: number
   disk_gb: number

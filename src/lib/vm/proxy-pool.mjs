@@ -905,7 +905,14 @@ export class ProxyPool extends EventEmitter {
   /** Allocate one healthy proxy with remaining capacity and bind to vmId */
   allocateForVm(
     vmId,
-    { ownerUserId = null, role = 'admin', excludeLocal = false, excludeProxyIds = null, busyProxyIds = null } = {},
+    {
+      ownerUserId = null,
+      role = 'admin',
+      allowPlatformFallback = false,
+      excludeLocal = false,
+      excludeProxyIds = null,
+      busyProxyIds = null,
+    } = {},
   ) {
     if (!vmId) return null
     if (this.state.proxies.some((p) => proxyHasVm(p, vmId) && proxyBlockedReason(p, this.state.config.ipv6_enabled)))
@@ -932,15 +939,19 @@ export class ProxyPool extends EventEmitter {
     if (!excludeLocal && localTarget !== LOCAL_EGRESS_ID && this.state.proxies.some((p) => p.id === LOCAL_EGRESS_ID)) {
       this.ensureLocalForNode(localEgressNodeId(localTarget))
     }
-    const candidates = this.state.proxies.filter((p) => {
+    const eligible = (p) => {
       if (excludeLocal && isLocalEgressProxy(p)) return false
       if (isLocalEgressProxy(p) && p.id !== localTarget) return false
       if (excluded?.has(p.id)) return false
       if (!p.enabled || p.status === 'dead' || p.status === 'fail') return false
       if (proxyBlockedReason(p, this.state.config.ipv6_enabled)) return false
       if (boundVmIdsOf(p).length >= limit) return false
-      return proxyOwnerId(p) === owner
-    })
+      return true
+    }
+    let candidates = this.state.proxies.filter((p) => eligible(p) && proxyOwnerId(p) === owner)
+    if (candidates.length === 0 && owner && allowPlatformFallback) {
+      candidates = this.state.proxies.filter((p) => eligible(p) && proxyOwnerId(p) === null)
+    }
     candidates.sort((a, b) => {
       if (busy) {
         const ba = busy.has(a.id) ? 1 : 0

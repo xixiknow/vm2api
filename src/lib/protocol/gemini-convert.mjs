@@ -21,6 +21,7 @@ import {
 } from '../gemini/prompt-normalizer.mjs'
 import { isClientStream } from './convert.mjs'
 import { extractImpliedModelEffort, isGeminiSeriesId, resolveGeminiDefaultEffort } from './gemini-model-policy.mjs'
+import { parseUserId } from '../identity/identity-rewrite.mjs'
 import { firstNonEmptyEffort, isEmptyEffortValue } from './log-fields.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 
@@ -87,7 +88,7 @@ const GEN_READ_OR_BUILT = new Set([
 
 const GOOGLE_SEARCH_TOOLS = new Set(['googleSearch', 'googleSearchRetrieval'])
 const CRAGGEMINI_GOOGLE_TOOLS = new Set(['googleSearch', 'googleSearchRetrieval', 'urlContext'])
-const CRAGGEMINI_VALID_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const CRAGGEMINI_VALID_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 const CRAGGEMINI_IMAGE_ASPECT_RATIOS = new Set([
   '1:1',
   '2:3',
@@ -328,6 +329,36 @@ function sanitizeConversationId(raw) {
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim()
   return trimmed && CRAGGEMINI_VALID_ID_RE.test(trimmed) ? trimmed : null
+}
+
+function extractInboundConversationId(body, headers = {}) {
+  const fromMeta = parseUserId(body?.metadata?.user_id)?.session_id
+  const metaClean = sanitizeConversationId(fromMeta)
+  if (metaClean) return metaClean
+  const hdrs = headers && typeof headers === 'object' ? headers : {}
+  const lowerHeaders = {}
+  for (const [k, v] of Object.entries(hdrs)) {
+    if (v == null || v === '') continue
+    lowerHeaders[String(k).toLowerCase()] = Array.isArray(v) ? String(v[0] || '') : String(v)
+  }
+  for (const key of [
+    'x-claude-code-session-id',
+    'x-session-id',
+    'x-conversation-id',
+    'session-id',
+    'session_id',
+    'thread-id',
+  ]) {
+    const clean = sanitizeConversationId(lowerHeaders[key])
+    if (clean) return clean
+  }
+  for (const key of ['conversation_id', 'conversationId', 'session_id', 'thread_id', 'prompt_cache_key']) {
+    const clean = sanitizeConversationId(body?.[key])
+    if (clean) return clean
+  }
+  const codexWindow = sanitizeConversationId(lowerHeaders['x-codex-window-id'])
+  if (codexWindow) return codexWindow
+  return null
 }
 
 function domainMatchesList(urlOrHost, domains) {
@@ -655,15 +686,19 @@ function stripAnthropicBillingLines(text) {
   return stripVendorBillingLines(text)
 }
 
-function sanitizeNativeTuiResponseValue(value, depth = 0) {
+function sanitizeNativeTuiResponseValue(value, depth = 0, { escapeSlashes = true } = {}) {
   if (depth > 16) return value
-  if (typeof value === 'string') return sanitizeNativeTuiText(value)
-  if (Array.isArray(value)) return value.map((item) => sanitizeNativeTuiResponseValue(item, depth + 1))
+  if (typeof value === 'string') {
+    return escapeSlashes ? sanitizeNativeTuiText(value) : stripIllegalControlChars(value)
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeNativeTuiResponseValue(item, depth + 1, { escapeSlashes }))
+  }
   if (isPlainObject(value)) {
     const out = {}
     for (const [k, v] of Object.entries(value)) {
       if (v === '[undefined]') continue
-      out[k] = sanitizeNativeTuiResponseValue(v, depth + 1)
+      out[k] = sanitizeNativeTuiResponseValue(v, depth + 1, { escapeSlashes })
     }
     return out
   }
@@ -708,8 +743,11 @@ function normalizeEffort(raw) {
 function parseInboundModelSpec(rawModel, { allowLeadingModelsPrefix = false } = {}) {
   let work = typeof rawModel === 'string' ? rawModel.trim() : ''
   if (!work) return { model: '', parenEffort: '' }
-  if (allowLeadingModelsPrefix && /^models\//i.test(work)) {
-    work = work.replace(/^models\//i, '')
+  if (work.includes('/')) {
+    if (allowLeadingModelsPrefix || /^models\//i.test(work) || !/^https?:/i.test(work)) {
+      const tail = work.split('/').filter(Boolean).pop()
+      if (tail) work = tail
+    }
   }
   if (/\[1m\]$/i.test(work)) {
     work = work.replace(/\[1m\]$/i, '')
@@ -777,6 +815,63 @@ function lowerOpenApiTypes(node) {
   return out
 }
 
+/**
+ * Check whether a JSON Schema `pattern` regex stays within the RE2-compatible
+ * subset accepted by CRAGGemini / agy (no lookarounds, backreferences, atomic
+ * groups, conditionals, or possessive quantifiers). Character classes and
+ * backslash escapes are tracked so literal sequences inside `[...]` or escaped
+ * parentheses do not trigger false positives (#1985).
+ */
+export function isRe2CompatibleRegex(pattern) {
+  if (typeof pattern !== 'string' || !pattern) return false
+  let inClass = false
+  let classStart = -1
+  let escaped = false
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]
+    if (escaped) {
+      if (!inClass) {
+        if (ch >= '1' && ch <= '9') return false
+        if (ch === 'k' && pattern[i + 1] === '<') return false
+      }
+      escaped = false
+      continue
+    }
+    if (ch === '\\') {
+      escaped = true
+      continue
+    }
+    if (inClass) {
+      if (ch === ']' && i > classStart) {
+        inClass = false
+        classStart = -1
+      }
+      continue
+    }
+    if (ch === '[') {
+      inClass = true
+      classStart = i + 1
+      if (pattern[classStart] === '^') classStart += 1
+      continue
+    }
+    if (ch === '(' && pattern[i + 1] === '?') {
+      const next = pattern[i + 2]
+      if (next === '=' || next === '!' || next === '>' || next === '(') return false
+      if (next === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')) return false
+    }
+    if (ch === '+' && i > 0) {
+      const prev = pattern[i - 1]
+      if (prev === '*' || prev === '+' || prev === '?' || prev === '}') {
+        // Count preceding backslashes to distinguish escaped literal `\+` / `\*` / `\?` / `\}`.
+        let slashes = 0
+        for (let j = i - 2; j >= 0 && pattern[j] === '\\'; j -= 1) slashes += 1
+        if (slashes % 2 === 0) return false
+      }
+    }
+  }
+  return true
+}
+
 function shapeJsonSchemaForGemini(node, isSchema = true) {
   if (isSchema && typeof node === 'boolean') return node ? {} : undefined
   if (!isPlainObject(node) || !isSchema) return node
@@ -797,6 +892,8 @@ function shapeJsonSchemaForGemini(node, isSchema = true) {
     } else if (SCHEMA_LIST.has(key) && Array.isArray(val)) {
       const list = val.map((item) => shapeJsonSchemaForGemini(item, true)).filter((item) => item !== undefined)
       if (list.length) out[key] = list
+    } else if (key === 'pattern') {
+      if (isRe2CompatibleRegex(val)) out[key] = val
     } else {
       out[key] = val
     }
@@ -1084,14 +1181,38 @@ export function sanitizeGeminiSchema(raw, { plain = false } = {}) {
     }
     for (const unionKey of ['anyOf', 'oneOf']) {
       if (Array.isArray(value[unionKey])) {
-        let pick = null
+        const nonNullAlts = []
         let nullable = false
         for (const alt of value[unionKey]) {
           if (isPlainObject(alt) && alt.type === 'null') nullable = true
-          else if (!pick && isPlainObject(alt)) pick = alt
+          else if (isPlainObject(alt)) nonNullAlts.push(alt)
         }
+        const pick =
+          nonNullAlts.find((a) => a.type === 'object' || a.properties != null) ||
+          nonNullAlts.find((a) => a.type === 'array' || a.items != null) ||
+          nonNullAlts[0] ||
+          null
         const out = pick ? walk(pick, depth + 1, `${pointer}/${unionKey}`) || {} : {}
         if (typeof value.description === 'string' && out.description === undefined) out.description = value.description
+        if (nonNullAlts.length > 1) {
+          const summaries = nonNullAlts.map((alt) => {
+            if (Array.isArray(alt.enum) && alt.enum.length) {
+              return `enum(${alt.enum.slice(0, 8).join('|')})`
+            }
+            if (alt.const !== undefined) return `const(${JSON.stringify(alt.const)})`
+            if (alt.type === 'object' || isPlainObject(alt.properties)) {
+              const keys = isPlainObject(alt.properties) ? Object.keys(alt.properties).slice(0, 8).join(',') : ''
+              return keys ? `object{${keys}}` : 'object'
+            }
+            if (alt.type === 'array' || alt.items != null) {
+              const itemType = isPlainObject(alt.items) && typeof alt.items.type === 'string' ? alt.items.type : 'any'
+              return `array<${itemType}>`
+            }
+            return typeof alt.type === 'string' ? alt.type : 'any'
+          })
+          const hint = `Accepted (${unionKey}): ${[...new Set(summaries)].join(' | ')}${nullable ? ' | null' : ''}`
+          out.description = out.description ? `${out.description} (${hint})` : hint
+        }
         if (nullable) out.nullable = true
         if (!out.type) out.type = 'string'
         return out
@@ -1100,6 +1221,7 @@ export function sanitizeGeminiSchema(raw, { plain = false } = {}) {
     const out = {}
     for (const [k, v] of Object.entries(value)) {
       if (PLAIN_SCHEMA_KEEP.has(k)) {
+        if (k === 'pattern' && !isRe2CompatibleRegex(v)) continue
         out[k] = v
       } else if ((k === 'exclusiveMinimum' || k === 'exclusiveMaximum') && typeof v === 'number') {
         const bound = k === 'exclusiveMinimum' ? 'minimum' : 'maximum'
@@ -1272,7 +1394,7 @@ function formatExecutableCodePart(part) {
   return ''
 }
 
-function parseGeminiNativeInbound(rawBody, { routeModel, routeStream }) {
+function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = {} }) {
   const body = geminiCamelCase(rawBody)
   const rawSelected = routeModel || (typeof body.model === 'string' ? body.model : '')
   if (body.model != null && routeModel && body.model !== routeModel) {
@@ -1387,8 +1509,16 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream }) {
             }
           }
         }
-        msg.parts.push({ kind: 'tool_result', callId: id, name, text: mergedText, isError, images })
-        for (const f of extraFiles) msg.parts.push(f)
+        msg.parts.push({
+          kind: 'tool_result',
+          callId: id,
+          name,
+          text: mergedText,
+          isError,
+          images,
+          files: extraFiles,
+          rawResponse: isPlainObject(fr.response) ? fr.response : null,
+        })
       } else if (isPlainObject(part.inlineData)) {
         const mimeType = typeof part.inlineData.mimeType === 'string' ? part.inlineData.mimeType.trim() : ''
         const data = typeof part.inlineData.data === 'string' ? part.inlineData.data.trim() : ''
@@ -1599,7 +1729,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream }) {
     responseFormat,
     safetySettings: Array.isArray(body.safetySettings) ? body.safetySettings : null,
     cachedContent: typeof body.cachedContent === 'string' ? body.cachedContent : null,
-    conversationId: sanitizeConversationId(body.conversationId ?? body.conversation_id),
+    conversationId: extractInboundConversationId(body, headers),
   }
 }
 
@@ -1964,7 +2094,7 @@ function parseOpenAIChatInbound(body, { headers }) {
     responseFormat,
     safetySettings: null,
     cachedContent: null,
-    conversationId: sanitizeConversationId(body.conversation_id ?? headers?.['x-conversation-id']),
+    conversationId: extractInboundConversationId(body, headers),
   }
 }
 
@@ -2449,9 +2579,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
     responseFormat,
     safetySettings: null,
     cachedContent: null,
-    conversationId: sanitizeConversationId(
-      body.conversation_id ?? body.previous_response_id ?? headers?.['x-conversation-id'],
-    ),
+    conversationId: extractInboundConversationId(body, headers) ?? sanitizeConversationId(body.previous_response_id),
   }
 }
 
@@ -2504,9 +2632,18 @@ function parseAnthropicInbound(body, { headers }) {
   const googleTools = []
   const tools = []
 
+  const pushAnthropicTool = (entry) => {
+    const existingIdx = tools.findIndex((t) => t.name === entry.name)
+    if (existingIdx >= 0) tools.splice(existingIdx, 1)
+    tools.push(entry)
+  }
+
   const addAnthropicTool = (tool) => {
     if (!isPlainObject(tool)) throw makeProtocolError(400, 'gemini_invalid_request', 'Each tool must be an object.')
     const typeLower = typeof tool.type === 'string' ? tool.type.trim().toLowerCase() : ''
+    if (typeLower.startsWith('advisor')) {
+      return
+    }
     if (typeLower.startsWith('web_search')) {
       webSearch = true
       searchOptions = mergeSearchOptions(searchOptions, tool)
@@ -2517,7 +2654,7 @@ function parseAnthropicInbound(body, { headers }) {
       return
     }
     if (typeLower === 'function' && isPlainObject(tool.function) && tool.function.name) {
-      tools.push({
+      pushAnthropicTool({
         name: String(tool.function.name),
         description: typeof tool.function.description === 'string' ? tool.function.description : '',
         schema: tool.function.parameters || { type: 'object', properties: {} },
@@ -2528,7 +2665,7 @@ function parseAnthropicInbound(body, { headers }) {
     }
     if (typeLower.startsWith('bash_')) {
       const spec = BUILTIN_CLIENT_TOOL_SCHEMAS.anthropic_bash
-      tools.push({
+      pushAnthropicTool({
         name: typeof tool.name === 'string' && tool.name ? tool.name : 'bash',
         description: typeof tool.description === 'string' && tool.description ? tool.description : spec.description,
         schema: tool.input_schema || spec.schema,
@@ -2539,7 +2676,7 @@ function parseAnthropicInbound(body, { headers }) {
     }
     if (typeLower.startsWith('text_editor_') || typeLower === 'str_replace_editor') {
       const spec = BUILTIN_CLIENT_TOOL_SCHEMAS.anthropic_text_editor
-      tools.push({
+      pushAnthropicTool({
         name: typeof tool.name === 'string' && tool.name ? tool.name : 'str_replace_based_edit_tool',
         description: typeof tool.description === 'string' && tool.description ? tool.description : spec.description,
         schema: tool.input_schema || spec.schema,
@@ -2550,7 +2687,7 @@ function parseAnthropicInbound(body, { headers }) {
     }
     if (typeLower.startsWith('memory_')) {
       const spec = BUILTIN_CLIENT_TOOL_SCHEMAS.anthropic_memory
-      tools.push({
+      pushAnthropicTool({
         name: typeof tool.name === 'string' && tool.name ? tool.name : 'memory',
         description: typeof tool.description === 'string' && tool.description ? tool.description : spec.description,
         schema: tool.input_schema || spec.schema,
@@ -2561,7 +2698,7 @@ function parseAnthropicInbound(body, { headers }) {
     }
     if (typeLower.startsWith('computer_')) {
       const spec = BUILTIN_CLIENT_TOOL_SCHEMAS.anthropic_computer
-      tools.push({
+      pushAnthropicTool({
         name: typeof tool.name === 'string' && tool.name ? tool.name : 'computer',
         description: typeof tool.description === 'string' && tool.description ? tool.description : spec.description,
         schema: tool.input_schema || spec.schema,
@@ -2571,13 +2708,51 @@ function parseAnthropicInbound(body, { headers }) {
       return
     }
     if (typeof tool.name === 'string' && tool.name) {
-      tools.push({
+      pushAnthropicTool({
         name: tool.name,
         description: typeof tool.description === 'string' ? tool.description : '',
         schema: tool.input_schema || tool.parameters || { type: 'object', properties: {} },
         strict: tool.strict === true,
         kind: 'anthropic_tool',
       })
+    }
+  }
+
+  const applyInlineToolAddition = (block) => {
+    const added = Array.isArray(block.tools)
+      ? block.tools
+      : isPlainObject(block.tool_definition)
+        ? [block.tool_definition]
+        : isPlainObject(block.tool)
+          ? [block.tool]
+          : typeof block.name === 'string' && block.name
+            ? [
+                {
+                  name: block.name,
+                  ...(typeof block.description === 'string' ? { description: block.description } : {}),
+                  ...(block.input_schema ? { input_schema: block.input_schema } : {}),
+                  ...(block.parameters ? { parameters: block.parameters } : {}),
+                  ...(block.strict === true ? { strict: true } : {}),
+                },
+              ]
+            : []
+    for (const t of added) addAnthropicTool(t)
+  }
+
+  const applyInlineToolRemoval = (block) => {
+    const names = new Set(
+      [
+        ...(typeof block.name === 'string' ? [block.name] : []),
+        ...(typeof block.tool_name === 'string' ? [block.tool_name] : []),
+        ...(Array.isArray(block.names) ? block.names : []),
+        ...(Array.isArray(block.tool_names) ? block.tool_names : []),
+        ...(Array.isArray(block.tools) ? block.tools.map((t) => (typeof t === 'string' ? t : t?.name)) : []),
+      ].filter(Boolean),
+    )
+    if (names.size) {
+      for (let idx = tools.length - 1; idx >= 0; idx--) {
+        if (names.has(tools[idx].name)) tools.splice(idx, 1)
+      }
     }
   }
 
@@ -2592,15 +2767,26 @@ function parseAnthropicInbound(body, { headers }) {
     const msgEff = normalizeEffort(raw.output_config?.effort)
     if (msgEff) midTurnEffort = msgEff
     if (raw.role === 'system') {
-      const sysText =
-        typeof raw.content === 'string'
-          ? raw.content
-          : Array.isArray(raw.content)
-            ? raw.content
-                .map((b) => (isPlainObject(b) && b.type === 'text' && typeof b.text === 'string' ? b.text : ''))
-                .filter(Boolean)
-                .join('\n')
-            : ''
+      const sysChunks = []
+      if (typeof raw.content === 'string') {
+        if (raw.content.trim()) sysChunks.push(raw.content)
+      } else if (Array.isArray(raw.content)) {
+        for (const block of raw.content) {
+          if (!isPlainObject(block)) continue
+          if (block.type === 'tool_addition') {
+            applyInlineToolAddition(block)
+            continue
+          }
+          if (block.type === 'tool_removal') {
+            applyInlineToolRemoval(block)
+            continue
+          }
+          if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+            sysChunks.push(block.text)
+          }
+        }
+      }
+      const sysText = sysChunks.join('\n')
       if (sysText.trim()) {
         if (inLeadingSystem) {
           extraSystemParts.push(sysText)
@@ -2616,6 +2802,7 @@ function parseAnthropicInbound(body, { headers }) {
     inLeadingSystem = false
     const parts = []
     let pendingThinkingSig = ''
+    let turnThinkingSig = ''
     if (typeof raw.content === 'string') {
       if (!isPlaceholderText(raw.content)) parts.push({ kind: 'text', text: raw.content, signature: '' })
     } else if (Array.isArray(raw.content)) {
@@ -2623,25 +2810,11 @@ function parseAnthropicInbound(body, { headers }) {
         if (!isPlainObject(block))
           throw makeProtocolError(400, 'gemini_invalid_request', 'Content block must be an object.')
         if (block.type === 'tool_addition') {
-          const added = Array.isArray(block.tools) ? block.tools : block.tool ? [block.tool] : []
-          for (const t of added) addAnthropicTool(t)
+          applyInlineToolAddition(block)
           continue
         }
         if (block.type === 'tool_removal') {
-          const names = new Set(
-            [
-              ...(typeof block.name === 'string' ? [block.name] : []),
-              ...(typeof block.tool_name === 'string' ? [block.tool_name] : []),
-              ...(Array.isArray(block.names) ? block.names : []),
-              ...(Array.isArray(block.tool_names) ? block.tool_names : []),
-              ...(Array.isArray(block.tools) ? block.tools.map((t) => (typeof t === 'string' ? t : t?.name)) : []),
-            ].filter(Boolean),
-          )
-          if (names.size) {
-            for (let idx = tools.length - 1; idx >= 0; idx--) {
-              if (names.has(tools[idx].name)) tools.splice(idx, 1)
-            }
-          }
+          applyInlineToolRemoval(block)
           continue
         }
         if (block.type === 'text') {
@@ -2686,9 +2859,10 @@ function parseAnthropicInbound(body, { headers }) {
             id,
             name: block.name,
             args: parseJsonObjectArgs(block.input),
-            signature: signature || pendingThinkingSig,
+            signature: signature || pendingThinkingSig || turnThinkingSig,
           })
           pendingThinkingSig = ''
+          turnThinkingSig = ''
         } else if (block.type === 'tool_result') {
           const { id } = unsignedToolCallId(block.tool_use_id || newCallId())
           let text = ''
@@ -2727,18 +2901,103 @@ function parseAnthropicInbound(body, { headers }) {
           if (!text.trim() && !images.length && !extraFiles.length) {
             text = isError ? EMPTY_TOOL_ERR_TEXT : EMPTY_TOOL_OK_TEXT
           }
-          parts.push({ kind: 'tool_result', callId: id, name: '', text, isError, images })
-          for (const f of extraFiles) parts.push(f)
+          parts.push({ kind: 'tool_result', callId: id, name: '', text, isError, images, files: extraFiles })
         } else if (block.type === 'thinking') {
           if (typeof block.signature === 'string' && block.signature.trim()) {
             pendingThinkingSig = block.signature.trim()
+            turnThinkingSig = pendingThinkingSig
           }
         } else if (block.type === 'redacted_thinking') {
           if (typeof block.data === 'string' && block.data.trim()) {
             pendingThinkingSig = block.data.trim()
+            turnThinkingSig = pendingThinkingSig
           }
-        } else if (block.type === 'server_tool_use' || block.type === 'web_search_tool_result') {
-          // Do not send foreign server tool replay blocks back to Gemini.
+        } else if (block.type === 'compaction') {
+          let compactionText = ''
+          if (typeof block.content === 'string') {
+            compactionText = block.content
+          } else if (Array.isArray(block.content)) {
+            const chunks = []
+            for (const sub of block.content) {
+              if (typeof sub === 'string') chunks.push(sub)
+              else if (isPlainObject(sub) && typeof sub.text === 'string') chunks.push(sub.text)
+            }
+            compactionText = chunks.join('\n')
+          } else if (typeof block.text === 'string') {
+            compactionText = block.text
+          }
+          if (compactionText && !isPlaceholderText(compactionText)) {
+            parts.push({ kind: 'text', text: compactionText, signature: pendingThinkingSig })
+            pendingThinkingSig = ''
+          }
+        } else if (block.type === 'server_tool_use') {
+          const toolName = typeof block.name === 'string' && block.name.trim() ? block.name.trim() : 'server_tool'
+          const query = typeof block.input?.query === 'string' ? block.input.query.trim() : ''
+          const summary =
+            toolName === 'web_search' && query
+              ? `[Server tool web_search] query: ${query}`
+              : `[Server tool ${toolName}] ${JSON.stringify(block.input ?? {})}`
+          parts.push({ kind: 'text', text: summary, signature: pendingThinkingSig })
+          pendingThinkingSig = ''
+        } else if (block.type === 'web_search_tool_result') {
+          const lines = []
+          const rawContent = block.content
+          if (Array.isArray(rawContent)) {
+            for (const entry of rawContent) {
+              if (!isPlainObject(entry)) continue
+              if (entry.type === 'web_search_tool_result_error') {
+                lines.push(`Error: ${entry.error_code || entry.message || 'search_failed'}`)
+                continue
+              }
+              const title = typeof entry.title === 'string' ? entry.title.trim() : ''
+              const url = typeof entry.url === 'string' ? entry.url.trim() : ''
+              const snippet =
+                typeof entry.snippet === 'string'
+                  ? entry.snippet.trim()
+                  : typeof entry.text === 'string'
+                    ? entry.text.trim()
+                    : ''
+              const head = title && url ? `${title} (${url})` : title || url
+              const line =
+                head && snippet ? `- ${head}: ${snippet}` : head ? `- ${head}` : snippet ? `- ${snippet}` : ''
+              if (line) lines.push(line)
+            }
+          } else if (isPlainObject(rawContent)) {
+            if (rawContent.type === 'web_search_tool_result_error') {
+              lines.push(`Error: ${rawContent.error_code || rawContent.message || 'search_failed'}`)
+            } else {
+              lines.push(JSON.stringify(rawContent))
+            }
+          } else if (typeof rawContent === 'string' && rawContent.trim()) {
+            lines.push(rawContent.trim())
+          }
+          if (lines.length) {
+            parts.push({ kind: 'text', text: `[Web search results]\n${lines.join('\n')}`, signature: '' })
+          }
+        } else if (block.type === 'advisor_tool_result') {
+          const extractAdvisorText = (val) => {
+            if (typeof val === 'string') return val.trim()
+            if (Array.isArray(val)) {
+              return val.map(extractAdvisorText).filter(Boolean).join('\n')
+            }
+            if (!isPlainObject(val)) return ''
+            if (val.type === 'advisor_redacted_result') return '[Advisor redacted result]'
+            if (val.type === 'advisor_tool_result_error') {
+              return `[Advisor error: ${val.error_code || val.message || 'unavailable'}]`
+            }
+            if (val.type === 'advisor_result') {
+              if (typeof val.text === 'string' && val.text.trim()) return val.text.trim()
+              if (val.content !== undefined) return extractAdvisorText(val.content)
+              return ''
+            }
+            if (typeof val.text === 'string' && val.text.trim()) return val.text.trim()
+            if (val.content !== undefined) return extractAdvisorText(val.content)
+            return ''
+          }
+          const advisorText = extractAdvisorText(block.content)
+          if (advisorText) {
+            parts.push({ kind: 'text', text: `[Advisor result]\n${advisorText}`, signature: '' })
+          }
         } else if (
           block.type === 'search_result' ||
           block.type === 'tool_reference' ||
@@ -2838,10 +3097,11 @@ function parseAnthropicInbound(body, { headers }) {
   const outFmt = body.output_config?.format ?? body.output_format
   if (isPlainObject(outFmt)) {
     if (outFmt.type === 'json_schema') {
-      if (outFmt.schema !== undefined && !isPlainObject(outFmt.schema)) {
+      const rawSchema = outFmt.schema !== undefined ? outFmt.schema : outFmt.json_schema?.schema
+      if (rawSchema !== undefined && !isPlainObject(rawSchema)) {
         throw makeProtocolError(400, 'gemini_invalid_request', 'output_format.schema must be a JSON object.')
       }
-      responseFormat = { type: 'json_schema', schema: outFmt.schema || { type: 'object' } }
+      responseFormat = { type: 'json_schema', schema: rawSchema || { type: 'object' } }
     } else if (outFmt.type === 'json_object') {
       responseFormat = { type: 'json_object' }
     }
@@ -2870,7 +3130,7 @@ function parseAnthropicInbound(body, { headers }) {
     responseFormat,
     safetySettings: null,
     cachedContent: null,
-    conversationId: sanitizeConversationId(body.conversation_id ?? headers?.['x-conversation-id']),
+    conversationId: extractInboundConversationId(body, headers),
   }
 }
 
@@ -3068,8 +3328,15 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
   }
 
   let allowedWireNames = null
-  if (Array.isArray(ir.allowedToolNames) && ir.allowedToolNames.length) {
-    allowedWireNames = new Set(ir.allowedToolNames.map((n) => nameToWire.get(n) || geminiFuncName(n)))
+  if (Array.isArray(ir.allowedToolNames)) {
+    if (!ir.allowedToolNames.length || ir.allowedToolNames.some((name) => !nameToWire.has(name))) {
+      throw makeProtocolError(
+        400,
+        'gemini_invalid_request',
+        'Allowed tools must be a non-empty subset of declared tools.',
+      )
+    }
+    allowedWireNames = new Set(ir.allowedToolNames.map((name) => nameToWire.get(name)))
   }
 
   let effectiveTools = normalizedTools
@@ -3078,13 +3345,19 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
   }
   if (typeof ir.toolChoice === 'string' && ir.toolChoice.startsWith('name:')) {
     const wantedRaw = ir.toolChoice.slice(5)
-    const wantedWire = nameToWire.get(wantedRaw) || geminiFuncName(wantedRaw)
-    if (!allowedWireNames) allowedWireNames = new Set([wantedWire])
+    const wantedWire = nameToWire.get(wantedRaw)
+    if (!wantedWire || (allowedWireNames && !allowedWireNames.has(wantedWire))) {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'The required function must be a declared, allowed tool.')
+    }
+    allowedWireNames = new Set([wantedWire])
   }
 
   const restoreContext = {
     protocol,
     toolMap,
+    // History-only names may be added to toolMap while building the request.
+    // They must not authorize new calls in the model's response.
+    declaredToolNames: new Set(normalizedTools.map((tool) => tool.wireName)),
     wireNameFor,
     toolChoice: ir.toolChoice || '',
     allowedToolNames: allowedWireNames,
@@ -3116,7 +3389,7 @@ export function parseInboundToGemini(protocol, body, { routeModel = null, routeS
     throw makeProtocolError(400, 'gemini_invalid_request', 'Request body must be a JSON object.')
   }
   let rawIr
-  if (protocol === 'gemini') rawIr = parseGeminiNativeInbound(body, { routeModel, routeStream })
+  if (protocol === 'gemini') rawIr = parseGeminiNativeInbound(body, { routeModel, routeStream, headers })
   else if (protocol === 'openai-chat') rawIr = parseOpenAIChatInbound(body, { headers })
   else if (protocol === 'openai-responses') rawIr = parseOpenAIResponsesInbound(body, { headers })
   else if (protocol === 'anthropic') rawIr = parseAnthropicInbound(body, { headers })
@@ -3205,11 +3478,15 @@ function modelSupportsGeminiDefaultThinking(model) {
   return false
 }
 
+function supportsGeminiXhighThinkingLevel(model) {
+  return /(?:hydrogen|neon)/i.test(String(model || ''))
+}
+
 function mapGemini3ThinkingLevel(effort, model) {
   if (effort === 'minimal') return /flash/i.test(model) ? 'minimal' : 'low'
   if (effort === 'low') return 'low'
   if (effort === 'medium') return 'medium'
-  if ((effort === 'xhigh' || effort === 'max') && /hydrogen/i.test(model)) return 'xhigh'
+  if ((effort === 'xhigh' || effort === 'max') && supportsGeminiXhighThinkingLevel(model)) return 'xhigh'
   return 'high'
 }
 
@@ -3322,9 +3599,10 @@ function ensureGeminiContentsValid(contents, { antigravity = false } = {}) {
  */
 export function buildGeminiRequest(
   ir,
-  { target = 'gemini', model = ir.model, defaultEffort, includeThinkingConfig = false } = {},
+  { target = 'gemini', model = ir.model, defaultEffort, includeThinkingConfig = false, escapeSlashes = true } = {},
 ) {
   const ag = target === 'antigravity'
+  const sanitizeAgText = (value) => (escapeSlashes ? sanitizeNativeTuiText(value) : stripIllegalControlChars(value))
   const claude = /claude/i.test(model)
   const callNames = new Map()
   const contents = []
@@ -3352,7 +3630,7 @@ export function buildGeminiRequest(
         }
       } else if (p.kind === 'text') {
         let text = stripAnthropicBillingLines(p.text || '')
-        if (ag) text = sanitizeNativeTuiText(text)
+        if (ag) text = sanitizeAgText(text)
         const substantive = !isPlaceholderText(text)
         const realSig = p.signature && p.signature !== SKIP_THOUGHT_SIGNATURE ? p.signature : ''
         if (substantive || (realSig && !claude)) {
@@ -3364,7 +3642,7 @@ export function buildGeminiRequest(
         if (p.data) parts.push({ inlineData: { mimeType: p.mediaType, data: p.data } })
         else if (p.url) {
           if (ag) {
-            const refText = sanitizeNativeTuiText(`[Attached ${p.mediaType || 'file'}: ${p.url}]`)
+            const refText = sanitizeAgText(`[Attached ${p.mediaType || 'file'}: ${p.url}]`)
             if (refText.trim()) parts.push({ text: refText })
           } else {
             parts.push({ fileData: { mimeType: p.mediaType, fileUri: p.url } })
@@ -3396,51 +3674,76 @@ export function buildGeminiRequest(
         parts.push(part)
       } else if (p.kind === 'tool_result') {
         const safeName = p.name ? resolveWireName(p.name) : callNames.get(p.callId) || 'tool'
-        const key = ag ? 'result' : p.isError ? 'error' : 'output'
-        let resultText = typeof p.text === 'string' ? p.text : ''
-        if (ag) resultText = sanitizeNativeTuiText(resultText)
-        if (!resultText.trim() && !(Array.isArray(p.images) && p.images.length)) {
-          resultText = p.isError ? EMPTY_TOOL_ERR_TEXT : EMPTY_TOOL_OK_TEXT
+        const mediaAttachments = [
+          ...(Array.isArray(p.images) ? p.images : []),
+          ...(Array.isArray(p.files) ? p.files : []),
+        ]
+        let responsePayload
+        if (isPlainObject(p.rawResponse) && Object.keys(p.rawResponse).length > 0) {
+          responsePayload = ag ? sanitizeNativeTuiResponseValue(p.rawResponse, 0, { escapeSlashes }) : p.rawResponse
+        } else {
+          let resultText = typeof p.text === 'string' ? p.text : ''
+          if (ag) resultText = sanitizeAgText(resultText)
+          if (!resultText.trim() && !mediaAttachments.length) {
+            resultText = p.isError ? EMPTY_TOOL_ERR_TEXT : EMPTY_TOOL_OK_TEXT
+          }
+          if (p.isError) {
+            responsePayload = ag ? { error: resultText, is_error: true } : { error: resultText }
+          } else {
+            const key = ag ? 'result' : 'output'
+            responsePayload = { [key]: resultText }
+          }
         }
         const fr = {
           name: safeName,
-          response: ag ? sanitizeNativeTuiResponseValue({ [key]: resultText }) : { [key]: resultText },
+          response: responsePayload,
         }
         if (p.callId) fr.id = ag ? p.callId.replace(/[^a-zA-Z0-9_-]/g, '_') : p.callId
         parts.push({ functionResponse: fr })
-        if (Array.isArray(p.images)) {
-          for (const img of p.images) {
-            if (img.data) parts.push({ inlineData: { mimeType: img.mediaType, data: img.data } })
-            else if (img.url) {
-              if (ag) {
-                const refText = sanitizeNativeTuiText(`[Attached ${img.mediaType || 'image'}: ${img.url}]`)
-                if (refText.trim()) parts.push({ text: refText })
-              } else {
-                parts.push({ fileData: { mimeType: img.mediaType, fileUri: img.url } })
-              }
+        for (const media of mediaAttachments) {
+          if (media.data) parts.push({ inlineData: { mimeType: media.mediaType, data: media.data } })
+          else if (media.url) {
+            if (ag) {
+              const refText = sanitizeAgText(`[Attached ${media.mediaType || 'image'}: ${media.url}]`)
+              if (refText.trim()) parts.push({ text: refText })
+            } else {
+              parts.push({ fileData: { mimeType: media.mediaType, fileUri: media.url } })
             }
           }
         }
       }
     }
 
-    // Separate user text from functionResponse into distinct user turns (Gemini rejects mixed turns).
-    let toolParts = parts
-    let userTextParts = []
-    if (role === 'user' && hasFunctionResponse(parts)) {
-      toolParts = []
+    // On direct Google Gemini API (!ag), separate user text from functionResponse into distinct user turns.
+    // On CRAGGemini (ag), keep [functionResponse, text] in the same user turn so trailing reminders never
+    // split into a second consecutive user turn that breaks suspended tool continuations (409 / 90s deadlock).
+    let groups
+    if (!ag && role === 'user' && hasFunctionResponse(parts)) {
+      const toolParts = []
+      const userTextParts = []
       for (const part of parts) {
         if (part.functionResponse || part.inlineData || part.fileData) toolParts.push(part)
         else userTextParts.push(part)
       }
+      groups = [toolParts, userTextParts]
+    } else if (ag && role === 'user' && hasFunctionResponse(parts)) {
+      const toolParts = []
+      const userTextParts = []
+      for (const part of parts) {
+        if (part.functionResponse || part.inlineData || part.fileData) toolParts.push(part)
+        else userTextParts.push(part)
+      }
+      groups = [[...toolParts, ...userTextParts]]
+    } else {
+      groups = [parts]
     }
-    for (const group of [toolParts, userTextParts]) {
+    for (const group of groups) {
       if (!group.length) continue
       const prev = contents[contents.length - 1]
       if (
         prev &&
         prev.role === role &&
-        (role !== 'user' || hasFunctionResponse(prev.parts) === hasFunctionResponse(group))
+        (role !== 'user' || ag || hasFunctionResponse(prev.parts) === hasFunctionResponse(group))
       ) {
         prev.parts.push(...group)
       } else {
@@ -3623,6 +3926,12 @@ export function normalizeGeminiUsage(metadata) {
   const int = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0)
   const rawPrompt = int(metadata.promptTokenCount ?? metadata.prompt_token_count)
   const rawCached = int(metadata.cachedContentTokenCount ?? metadata.cached_content_token_count)
+  const cacheWrite = int(
+    metadata.cachedWriteTokens ??
+      metadata.cached_write_tokens ??
+      metadata.cacheCreationInputTokenCount ??
+      metadata.cache_creation_input_tokens,
+  )
   const candidates = int(metadata.candidatesTokenCount ?? metadata.candidates_token_count)
   const thoughts = int(metadata.thoughtsTokenCount ?? metadata.thoughts_token_count)
   const total = int(metadata.totalTokenCount ?? metadata.total_token_count)
@@ -3639,8 +3948,9 @@ export function normalizeGeminiUsage(metadata) {
     input_tokens: Math.max(prompt - cached, 0),
     output_tokens: output,
     cache_read_tokens: cached,
+    cache_creation_input_tokens: cacheWrite,
     reasoning_tokens: thoughts,
-    total_tokens: total || prompt + output,
+    total_tokens: total || prompt + cacheWrite + output,
   }
 }
 
@@ -3715,18 +4025,28 @@ export function toAnthropicUsage(usage = {}) {
     : Number.isSafeInteger(usage.cache_read_input_tokens)
       ? usage.cache_read_input_tokens
       : 0
+  const cacheWrite = Number.isSafeInteger(usage.cache_creation_input_tokens)
+    ? usage.cache_creation_input_tokens
+    : Number.isSafeInteger(usage.cache_creation_tokens)
+      ? usage.cache_creation_tokens
+      : 0
   const out = { input_tokens: input, output_tokens: output }
   if (cached > 0) out.cache_read_input_tokens = cached
+  if (cacheWrite > 0) out.cache_creation_input_tokens = cacheWrite
   return out
 }
 
 function stopReasonFromGemini(finishReason, sawTool) {
   const raw = String(finishReason || '').toUpperCase()
   if (raw === 'MAX_TOKENS') return 'length'
-  if (
-    ['STOP', 'FINISH_REASON_UNSPECIFIED', 'OTHER', 'MALFORMED_FUNCTION_CALL', 'UNEXPECTED_TOOL_CALL', ''].includes(raw)
-  ) {
+  if (raw === 'STOP') {
     return sawTool ? 'tool' : 'stop'
+  }
+  if (raw === 'MALFORMED_FUNCTION_CALL' || raw === 'UNEXPECTED_TOOL_CALL' || raw === 'TOO_MANY_TOOL_CALLS') {
+    return sawTool ? 'tool' : 'malformed_tool_call'
+  }
+  if (raw === 'OTHER' || raw === 'FINISH_REASON_UNSPECIFIED' || raw === '') {
+    return sawTool ? 'tool' : 'other'
   }
   return 'filter'
 }
@@ -3752,6 +4072,58 @@ function stopToAnthropicReason(stop) {
   return 'end_turn'
 }
 
+function geminiErrorInfoReason(error) {
+  const details = Array.isArray(error?.details) ? error.details : []
+  const info = details.find(
+    (item) =>
+      item?.['@type'] === 'type.googleapis.com/google.rpc.ErrorInfo' && typeof item.reason === 'string' && item.reason,
+  )
+  return info ? { reason: info.reason } : {}
+}
+
+function geminiErrorControlFields(outer, inner = null) {
+  const out = {}
+  const details = isPlainObject(inner?.details) ? inner.details : isPlainObject(outer?.details) ? outer.details : null
+  const retryable =
+    typeof outer?.retryable === 'boolean'
+      ? outer.retryable
+      : typeof inner?.retryable === 'boolean'
+        ? inner.retryable
+        : typeof details?.retryable === 'boolean'
+          ? details.retryable
+          : undefined
+  if (typeof retryable === 'boolean') out.retryable = retryable
+  const failoverable =
+    typeof outer?.failoverable === 'boolean'
+      ? outer.failoverable
+      : typeof inner?.failoverable === 'boolean'
+        ? inner.failoverable
+        : typeof details?.failoverable === 'boolean'
+          ? details.failoverable
+          : undefined
+  if (typeof failoverable === 'boolean') out.failoverable = failoverable
+  const workerCode =
+    (typeof outer?.worker_code === 'string' && outer.worker_code.trim()) ||
+    (typeof inner?.worker_code === 'string' && inner.worker_code.trim())
+  if (workerCode) out.worker_code = workerCode
+  const upstreamStatus = Number.isInteger(outer?.upstream_status)
+    ? outer.upstream_status
+    : Number.isInteger(inner?.upstream_status)
+      ? inner.upstream_status
+      : undefined
+  if (upstreamStatus !== undefined) out.upstream_status = upstreamStatus
+  if (outer?.content_rejected === true || inner?.content_rejected === true) {
+    out.content_rejected = true
+  }
+  const retryAfterMs = Number.isInteger(outer?.retry_after_ms)
+    ? outer.retry_after_ms
+    : Number.isInteger(inner?.retry_after_ms)
+      ? inner.retry_after_ms
+      : undefined
+  if (retryAfterMs !== undefined) out.retry_after_ms = retryAfterMs
+  return out
+}
+
 /** Parse one raw SSE frame (`data: ...\n\n`) from Gemini API or Code Assist. */
 export function parseGeminiSseFrame(frame) {
   const normalized = String(frame || '').replace(/\r\n/g, '\n')
@@ -3766,6 +4138,16 @@ export function parseGeminiSseFrame(frame) {
     const value = rawVal.startsWith(' ') ? rawVal.slice(1) : rawVal
     if (field === 'event') eventName = value.trim()
     else if (field === 'data') dataLines.push(value)
+  }
+  if (eventName === 'kin_provider_result') {
+    const raw = dataLines.join('\n').trim()
+    if (!raw) return { kind: 'ignore' }
+    try {
+      const parsed = JSON.parse(raw)
+      return isPlainObject(parsed) ? { kind: 'provider_result', data: parsed } : { kind: 'ignore' }
+    } catch {
+      return { kind: 'ignore' }
+    }
   }
   if (eventName === 'error') {
     const raw = dataLines.join('\n')
@@ -3785,6 +4167,8 @@ export function parseGeminiSseFrame(frame) {
           (typeof parsed?.code === 'string' && parsed.code) ||
           'gemini_inference_failed',
         message: parsed?.error?.message || parsed?.message || 'Gemini stream error',
+        ...geminiErrorInfoReason(parsed?.error || parsed),
+        ...geminiErrorControlFields(parsed, parsed?.error),
       }
     } catch {
       return { kind: 'error', status: 502, code: 'gemini_inference_failed', message: raw || 'Gemini stream error' }
@@ -3804,8 +4188,14 @@ export function parseGeminiSseFrame(frame) {
     return {
       kind: 'error',
       status: Number.isInteger(payload.error.code) ? payload.error.code : 502,
-      code: payload.error.status || 'gemini_inference_failed',
+      code:
+        (typeof payload.error.code === 'string' && payload.error.code) ||
+        payload.error.status ||
+        (typeof payload.code === 'string' && payload.code) ||
+        'gemini_inference_failed',
       message: payload.error.message || 'Gemini returned an error frame',
+      ...geminiErrorInfoReason(payload.error),
+      ...geminiErrorControlFields(payload, payload.error),
     }
   }
   const response = payload.response !== undefined ? payload.response : payload
@@ -3814,8 +4204,13 @@ export function parseGeminiSseFrame(frame) {
     return {
       kind: 'error',
       status: Number.isInteger(response.error.code) ? response.error.code : 502,
-      code: response.error.status || 'gemini_inference_failed',
+      code:
+        (typeof response.error.code === 'string' && response.error.code) ||
+        response.error.status ||
+        'gemini_inference_failed',
       message: response.error.message || 'Gemini returned an error frame',
+      ...geminiErrorInfoReason(response.error),
+      ...geminiErrorControlFields(response, response.error),
     }
   }
   const meta = isPlainObject(payload.craggeminiMeta)
@@ -3968,8 +4363,47 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
     decodeSseFrame(frame, emit) {
       const parsed = parseGeminiSseFrame(frame)
       if (parsed.kind === 'chunk') decodeChunk(parsed.chunk, emit, parsed.meta)
-      else if (parsed.kind === 'error') {
-        emit({ kind: 'error', status: parsed.status, code: parsed.code, message: parsed.message })
+      else if (parsed.kind === 'provider_result') {
+        const pr = parsed.data
+        emit({ kind: 'provider_result', providerResult: pr })
+        if (
+          typeof pr.conversation_id === 'string' ||
+          typeof pr.native_conversation_id === 'string' ||
+          typeof pr.awaiting_tool_results === 'boolean'
+        ) {
+          emit({
+            kind: 'meta',
+            conversationId: typeof pr.conversation_id === 'string' ? pr.conversation_id : '',
+            nativeConversationId: typeof pr.native_conversation_id === 'string' ? pr.native_conversation_id : '',
+            awaitingToolResults: pr.awaiting_tool_results === true,
+          })
+        }
+        if (isPlainObject(pr.usage)) {
+          const u = pr.usage
+          const inputTokens = Number.isFinite(Number(u.input_tokens)) ? Math.max(0, Number(u.input_tokens)) : 0
+          const outputTokens = Number.isFinite(Number(u.output_tokens)) ? Math.max(0, Number(u.output_tokens)) : 0
+          const cacheRead = Number.isFinite(Number(u.cache_read_input_tokens))
+            ? Math.max(0, Number(u.cache_read_input_tokens))
+            : 0
+          const rawCacheWrite = u.cache_creation_input_tokens ?? u.cached_write_tokens ?? u.cachedWriteTokens
+          const cacheWrite = Number.isFinite(Number(rawCacheWrite)) ? Math.max(0, Number(rawCacheWrite)) : 0
+          const thinkingTokens = Number.isFinite(Number(u.thinking_tokens)) ? Math.max(0, Number(u.thinking_tokens)) : 0
+          if (inputTokens > 0 || outputTokens > 0 || cacheRead > 0 || cacheWrite > 0 || thinkingTokens > 0) {
+            latestUsage = {
+              input_tokens: inputTokens,
+              output_tokens: outputTokens,
+              total_tokens: inputTokens + cacheRead + cacheWrite + outputTokens,
+              cache_read_tokens: cacheRead,
+              cache_read_input_tokens: cacheRead,
+              cache_creation_input_tokens: cacheWrite,
+              reasoning_tokens: thinkingTokens,
+            }
+            emittedUsage = latestUsage
+            emit({ kind: 'usage', usage: latestUsage })
+          }
+        }
+      } else if (parsed.kind === 'error') {
+        emit(parsed)
       } else if (parsed.kind === 'invalid') {
         emit({ kind: 'error', status: 502, code: 'gemini_inference_invalid_output', message: parsed.message })
       }
@@ -4058,6 +4492,7 @@ export function createGeminiRestoreTransform(
   const enforceMaxTokens = ag && Number.isInteger(ctx.maxOutputTokens) && ctx.maxOutputTokens > 0
 
   let terminated = false
+  let toolValidationFailed = false
   let stopBuf = ''
   let formatBuf = ''
   let emittedToolCalls = 0
@@ -4115,7 +4550,7 @@ export function createGeminiRestoreTransform(
   }
 
   const checkTokenCap = (emit) => {
-    if (!enforceMaxTokens || terminated) return false
+    if (!enforceMaxTokens || terminated || emittedChars <= 0) return false
     const estTokens = Math.max(observedOutputTokens, Math.ceil(emittedChars / 4))
     if (estTokens >= ctx.maxOutputTokens) {
       if (stopBuf) {
@@ -4140,18 +4575,23 @@ export function createGeminiRestoreTransform(
         emit(event)
         return
       }
-      if (event.kind === 'meta' || event.kind === 'start' || event.kind === 'error') {
-        if (terminated && event.kind !== 'meta') return
+      if (
+        event.kind === 'meta' ||
+        event.kind === 'provider_result' ||
+        event.kind === 'start' ||
+        event.kind === 'error'
+      ) {
+        if (terminated && event.kind !== 'meta' && event.kind !== 'provider_result') return
         emit(event)
         return
       }
-      if (terminated) return
+      if (terminated || toolValidationFailed) return
 
       if (event.kind === 'thinking') {
         if (ctx.hideThinking) return
-        emittedChars += (event.text || '').length
+        // Do not count thinking characters against the text chars/4 cap; thinking-only
+        // prefixes must never cancel upstream mid-thought into 200 length output_tokens=0.
         emit(event)
-        checkTokenCap(emit)
         return
       }
 
@@ -4191,6 +4631,18 @@ export function createGeminiRestoreTransform(
           ) {
             return
           }
+        }
+        if (!entry || !ctx.declaredToolNames?.has(entry.wireName)) {
+          toolValidationFailed = true
+          emit({
+            kind: 'error',
+            status: 502,
+            code: 'gemini_inference_invalid_output',
+            reason: 'undeclared_tool_call',
+            localError: true,
+            message: 'Upstream returned an undeclared function call.',
+          })
+          return
         }
         if (ctx.disableParallelTools && emittedToolCalls >= 1) return
         emittedToolCalls += 1
@@ -4269,7 +4721,7 @@ export function createGeminiRestoreTransform(
       emit(event)
     },
     flush(emit) {
-      if (terminated) return
+      if (terminated || toolValidationFailed) return
       if (bufferForResponseFormat && formatBuf) {
         const clean = unwrapStructuredText(formatBuf, ctx.responseFormat)
         formatBuf = ''
@@ -4296,6 +4748,7 @@ export function createGeminiCollector({ fallbackModel = '' } = {}) {
   let usage = null
   let error = null
   let meta = null
+  let providerResult = null
   const searches = []
 
   return {
@@ -4318,6 +4771,9 @@ export function createGeminiCollector({ fallbackModel = '' } = {}) {
             nativeConversationId: event.nativeConversationId || meta?.nativeConversationId || '',
             awaitingToolResults: event.awaitingToolResults === true || meta?.awaitingToolResults === true,
           }
+          break
+        case 'provider_result':
+          providerResult = event.providerResult || null
           break
         case 'thinking': {
           const last = parts[parts.length - 1]
@@ -4403,10 +4859,12 @@ export function createGeminiCollector({ fallbackModel = '' } = {}) {
         stopSequence,
         sawFinish,
         meta,
+        providerResult,
         usage: usage || {
           input_tokens: 0,
           output_tokens: 0,
           cache_read_tokens: 0,
+          cache_creation_input_tokens: 0,
           reasoning_tokens: 0,
           total_tokens: 0,
         },
@@ -4750,22 +5208,26 @@ export function formatGeminiProtocolError(protocol, status, code, message, detai
           ? 'not_found_error'
           : code === 'api_key_quota_exhausted'
             ? 'quota_error'
-            : code === 'api_key_rate_limit' ||
-                code === 'api_key_concurrency_limit' ||
-                code === 'user_concurrency_limit' ||
-                status === 429
-              ? 'rate_limit_error'
-              : status >= 500
-                ? 'api_error'
-                : 'invalid_request_error'
+            : status === 529 || code === 'pool_overloaded' || code === 'upstream_overloaded'
+              ? 'overloaded_error'
+              : status === 504 || status === 408 || code === 'upstream_timeout' || code === 'gemini_inference_timeout'
+                ? 'timeout_error'
+                : code === 'api_key_rate_limit' ||
+                    code === 'api_key_concurrency_limit' ||
+                    code === 'user_concurrency_limit' ||
+                    status === 429
+                  ? 'rate_limit_error'
+                  : status >= 500
+                    ? 'api_error'
+                    : 'invalid_request_error'
   if (protocol === 'anthropic') {
     return { type: 'error', error: hasDetails ? { type, message, code, details } : { type, message, code } }
   }
   return { error: hasDetails ? { type, code, message, details } : { type, code, message } }
 }
 
-export function formatGeminiProtocolStreamError(protocol, status, code, message) {
-  const payload = formatGeminiProtocolError(protocol, status, code, message)
+export function formatGeminiProtocolStreamError(protocol, status, code, message, details = null) {
+  const payload = formatGeminiProtocolError(protocol, status, code, message, details)
   if (protocol === 'anthropic') {
     return buildAnthropicSseError(payload.error)
   }
@@ -4974,20 +5436,22 @@ export function createGeminiProtocolStreamEncoder(
       openBlock = null
       return out
     }
+    let initialStartUsage = null
     return {
       push(event) {
         if (finished || !event) return ''
         collector.push(event)
         if (event.kind === 'start') {
           if (event.model) resolvedModel = event.model
-          return ensureStart(event.usage)
+          if (event.usage) initialStartUsage = event.usage
+          return ''
         }
         if (event.kind === 'model') {
           if (event.model) resolvedModel = event.model
           return ''
         }
         if (event.kind === 'thinking') {
-          let out = ensureStart()
+          let out = ensureStart(initialStartUsage)
           if (openBlock?.type !== 'thinking' || openBlock.signed) {
             out += closeOpen()
             const index = blockIndex++
@@ -5001,7 +5465,7 @@ export function createGeminiProtocolStreamEncoder(
           return out
         }
         if (event.kind === 'thinking_signature') {
-          let out = ensureStart()
+          let out = ensureStart(initialStartUsage)
           if (openBlock?.type !== 'thinking' || openBlock.signed) {
             out += closeOpen()
             const index = blockIndex++
@@ -5016,7 +5480,7 @@ export function createGeminiProtocolStreamEncoder(
           return out
         }
         if (event.kind === 'text') {
-          let out = ensureStart()
+          let out = ensureStart(initialStartUsage)
           if (openBlock?.type !== 'text') {
             out += closeOpen()
             const index = blockIndex++
@@ -5027,7 +5491,7 @@ export function createGeminiProtocolStreamEncoder(
           return out
         }
         if (event.kind === 'image' && event.data) {
-          let out = ensureStart() + closeOpen()
+          let out = ensureStart(initialStartUsage) + closeOpen()
           const index = blockIndex++
           out += sse('content_block_start', { index, content_block: { type: 'text', text: '' } })
           out += sse('content_block_delta', {
@@ -5038,7 +5502,7 @@ export function createGeminiProtocolStreamEncoder(
           return out
         }
         if (event.kind === 'tool_call') {
-          let out = ensureStart() + closeOpen()
+          let out = ensureStart(initialStartUsage) + closeOpen()
           const index = blockIndex++
           out += sse('content_block_start', {
             index,

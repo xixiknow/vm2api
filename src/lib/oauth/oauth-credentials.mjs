@@ -22,6 +22,91 @@ import {
 } from './credential-mode.mjs'
 import { resolveAuthScheme } from './auth-scheme.mjs'
 import { flattenOauthIdentity, normalizeSubscriptionType } from './oauth-identity.mjs'
+import { getCacheRuntime } from '../cache/index.mjs'
+
+const credentialRefreshTail = new Map()
+const OAUTH_DISTRIBUTED_LOCK_TTL_MS = 30_000
+const OAUTH_DISTRIBUTED_LOCK_WAIT_MS = 25_000
+const OAUTH_DISTRIBUTED_LOCK_RETRY_MS = 50
+
+export const OAUTH_REFRESH_LOCK_BUSY_CODE = 'oauth_refresh_lock_busy'
+
+function makeRefreshLockBusyError(key) {
+  const err = new Error(`OAuth refresh lock busy for ${key}`)
+  err.code = OAUTH_REFRESH_LOCK_BUSY_CODE
+  err.retryable = true
+  return err
+}
+
+/**
+ * Per-key refresh serialization (SSOT shared across Claude & Codex).
+ * Always serializes locally first, then (for Codex keys or `opts.distributed === true`)
+ * acquires a Redis distributed lock (`lock:oauth_refresh:<key>`) when Redis is ready so
+ * multi-instance deployments never double-spend single-use OpenAI refresh tokens.
+ * - Fail-open when Redis is unavailable or errors (`!hasRedis` / `backend === 'failopen'`).
+ * - Fail-closed (`oauth_refresh_lock_busy`) when Redis is healthy and confirms a peer instance
+ *   still owns the lock past `waitMs`, preventing concurrent single-use refresh token replay.
+ */
+export function withCredentialRefreshLock(key, fn, opts = {}) {
+  const cacheClient = opts?.cacheClient || getCacheRuntime()?.client || null
+  const localKey = opts?.cacheClient?.instanceId ? `${opts.cacheClient.instanceId}:${key}` : key
+  const prev = credentialRefreshTail.get(localKey) || Promise.resolve()
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const tail = prev.catch(() => {}).then(() => gate)
+  credentialRefreshTail.set(localKey, tail)
+  const useDistributed =
+    opts?.distributed === true || (opts?.distributed !== false && String(key || '').startsWith('codex:'))
+  const ttlMs = Math.max(1_000, Number(opts?.ttlMs) || OAUTH_DISTRIBUTED_LOCK_TTL_MS)
+  const waitMs = Math.max(0, Number(opts?.waitMs ?? OAUTH_DISTRIBUTED_LOCK_WAIT_MS))
+  const retryDelayMs = Math.max(10, Number(opts?.retryDelayMs) || OAUTH_DISTRIBUTED_LOCK_RETRY_MS)
+
+  return prev
+    .catch(() => {})
+    .then(async () => {
+      let distributedLock = null
+      let renewTimer = null
+      const lockName = `oauth_refresh:${key}`
+      try {
+        if (useDistributed && cacheClient?.hasRedis && typeof cacheClient.acquireDistributedLock === 'function') {
+          let res = null
+          try {
+            res = await cacheClient.acquireDistributedLock(lockName, { ttlMs, waitMs, retryDelayMs })
+          } catch {
+            res = null // Redis transport error -> fail-open to local execution
+          }
+          if (res?.acquired && res.token && res.backend === 'redis') {
+            distributedLock = res
+            if (ttlMs >= 2_000 && typeof cacheClient.renewDistributedLock === 'function') {
+              renewTimer = setInterval(
+                () => {
+                  cacheClient.renewDistributedLock(lockName, distributedLock, ttlMs).catch(() => {})
+                },
+                Math.floor(ttlMs / 2),
+              )
+              renewTimer.unref?.()
+            }
+          } else if (res && res.acquired === false && res.backend === 'redis') {
+            // Redis is healthy and confirmed a peer instance still holds the lock:
+            // never execute fn() concurrently or we risk revoking single-use refresh tokens.
+            throw makeRefreshLockBusyError(key)
+          }
+        }
+        return await fn()
+      } finally {
+        if (renewTimer) clearInterval(renewTimer)
+        if (distributedLock && typeof cacheClient?.releaseDistributedLock === 'function') {
+          try {
+            await cacheClient.releaseDistributedLock(lockName, distributedLock)
+          } catch {}
+        }
+        release()
+        if (credentialRefreshTail.get(localKey) === tail) credentialRefreshTail.delete(localKey)
+      }
+    })
+}
 
 export const REFRESH_SKEW_MS = 5 * 60 * 1000
 
@@ -174,6 +259,49 @@ export function stripSlotCredentialEmailBytes(raw) {
   return { changed: true, data: Buffer.from(`${JSON.stringify(doc, null, 2)}\n`, 'utf8') }
 }
 
+function lstatOrNull(target) {
+  try {
+    return fs.lstatSync(target)
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null
+    throw error
+  }
+}
+
+function unsafeCredentialPathError(message) {
+  const err = new Error(message)
+  err.code = 'unsafe_credential_path'
+  return err
+}
+
+/**
+ * Reject host-side symlink traversal on container-writable slot paths
+ * (`cli-home`, `.claude`, `credentials.json`, and its lock/attempt sidecars).
+ * `.credentials.json` is intentionally excluded because it is the official
+ * relative symlink alias pointing at `credentials.json`.
+ */
+export function assertSafeSlotCredentialPaths(homeDir) {
+  if (!homeDir) return { ok: false, reason: 'home_missing' }
+  const homeStat = lstatOrNull(homeDir)
+  if (homeStat && (homeStat.isSymbolicLink() || !homeStat.isDirectory())) {
+    throw unsafeCredentialPathError('slot cli-home must be a real directory')
+  }
+  const claudeDir = path.join(homeDir, '.claude')
+  const claudeStat = lstatOrNull(claudeDir)
+  if (claudeStat) {
+    if (claudeStat.isSymbolicLink() || !claudeStat.isDirectory()) {
+      throw unsafeCredentialPathError('slot .claude must be a real directory')
+    }
+    for (const name of ['credentials.json', 'credentials.json.lock', 'credentials.json.refresh-attempt']) {
+      const entryStat = lstatOrNull(path.join(claudeDir, name))
+      if (entryStat && (entryStat.isSymbolicLink() || !entryStat.isFile())) {
+        throw unsafeCredentialPathError(`slot ${name} must be a regular file`)
+      }
+    }
+  }
+  return { ok: true, claudeDir, file: path.join(claudeDir, 'credentials.json') }
+}
+
 /** Remove legacy email fields from an existing slot credentials.json in place without rewriting clean files. */
 export function stripWorkerCredentialEmail(homeDir, { uid, gid } = {}) {
   const file = slotWorkerCredentialPath(homeDir)
@@ -181,6 +309,7 @@ export function stripWorkerCredentialEmail(homeDir, { uid, gid } = {}) {
   let raw
   let prevMode = 0o600
   try {
+    assertSafeSlotCredentialPaths(homeDir)
     const st = fs.lstatSync(file)
     if (!st.isFile()) return { changed: false }
     prevMode = st.mode & 0o777
@@ -262,6 +391,11 @@ export function ensureOfficialCredentialLink(homeDir, { uid, gid, create = false
   const workerFile = path.join(claudeDir, 'credentials.json')
   const officialFile = path.join(claudeDir, '.credentials.json')
   if (!homeDir) return { wrote: false, error: 'home missing' }
+  try {
+    assertSafeSlotCredentialPaths(homeDir)
+  } catch (error) {
+    return { wrote: false, linked: false, error: error?.code || 'unsafe_credential_path' }
+  }
   const workerGrant = regularOauthGrant(workerFile)
   const adopt =
     !!adoptOfficial &&
@@ -330,6 +464,7 @@ export function readWorkerCredentialFile(homeDir) {
   const file = slotWorkerCredentialPath(homeDir)
   if (!file) return null
   try {
+    assertSafeSlotCredentialPaths(homeDir)
     if (!fs.existsSync(file)) return null
     const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
     const api = doc?.anthropicApiKey && typeof doc.anthropicApiKey === 'object' ? doc.anthropicApiKey : null
@@ -463,6 +598,7 @@ export function slotUidGidFromHomeDir(homeDir) {
 
 export function ensureSlotClaudeOwnership(homeDir, uid = null, gid = null) {
   if (!homeDir) return
+  assertSafeSlotCredentialPaths(homeDir)
   let u = uid
   let g = gid
   if (u == null || g == null) {
@@ -478,7 +614,10 @@ export function ensureSlotClaudeOwnership(homeDir, uid = null, gid = null) {
   fs.mkdirSync(claudeDir, { recursive: true, mode: 0o700 })
   for (const p of [homeDir, claudeDir, ...SLOT_CLAUDE_FILES.map((name) => path.join(claudeDir, name))]) {
     try {
-      if (fs.existsSync(p)) fs.chownSync(p, user, group)
+      const st = lstatOrNull(p)
+      if (!st) continue
+      if (st.isSymbolicLink()) fs.lchownSync(p, user, group)
+      else fs.chownSync(p, user, group)
     } catch {}
   }
 }
@@ -494,10 +633,28 @@ function chownSlotCredentialFile(homeDir, file) {
 
 function sealSlotCredentialFile(file) {
   if (!file) return
-  // Slot Claude must not rewrite the shared RT; that drops kinGeneration.
+  // Slot processes must never rewrite panel credentials.json.
   try {
     fs.chmodSync(file, 0o444)
   } catch {}
+}
+
+/**
+ * Restore panel SSOT invariants after an in-place panel refresh: strip any email,
+ * keep slot ownership + 0444 read-only seal, and relink `.credentials.json` without
+ * ever adopting a slot-written regular file.
+ */
+export function sealWorkerCredentialFile(homeDir) {
+  const file = slotWorkerCredentialPath(homeDir)
+  if (!file) return { sealed: false, reason: 'missing' }
+  assertSafeSlotCredentialPaths(homeDir)
+  const st = lstatOrNull(file)
+  if (!st || !st.isFile()) return { sealed: false, reason: 'missing' }
+  stripWorkerCredentialEmail(homeDir)
+  chownSlotCredentialFile(homeDir, file)
+  sealSlotCredentialFile(file)
+  ensureOfficialCredentialLink(homeDir, { ...slotUidGidFromHomeDir(homeDir), adoptOfficial: false })
+  return { sealed: true, path: file }
 }
 
 /** Write slot credentials.json for imports and worker-owned credential updates. */
@@ -505,6 +662,7 @@ function sealSlotCredentialFile(file) {
 export function writeWorkerCredentialFile(homeDir, cred) {
   const file = slotWorkerCredentialPath(homeDir)
   if (!file) return null
+  assertSafeSlotCredentialPaths(homeDir)
   const mode = credentialModeFromOauth(cred)
   const authScheme = resolveAuthScheme({ mode, auth_scheme: cred.auth_scheme || cred.authScheme })
   if (mode === 'apikey') {
@@ -763,7 +921,7 @@ export function persistOauthToVm(vmPath, cred, { acceptLiveGrant = false, operat
   return vm
 }
 
-function isQuotaParkReason(reason) {
+export function isQuotaParkReason(reason) {
   return /^quota_\d+[mhd]|account_quota_exhausted|^rate_limited$/i.test(String(reason || ''))
 }
 
@@ -895,9 +1053,9 @@ export function clearVmAuthCooldown(vmPath) {
   return vm
 }
 
-// The control plane lost track of the worker: the refresh may or may not have run.
+// The control plane lost track of the worker or slot projection failed after rotation.
 const WORKER_TRANSPORT_CODES =
-  /^(worker_output_invalid|worker_exec_failed|worker_timeout|worker_output_limit|credential_pull_failed)$/i
+  /^(worker_output_invalid|worker_exec_failed|worker_timeout|worker_output_limit|credential_pull_failed|credential_sync_failed)$/i
 
 /** Lost answers are retryable only when the worker's attempt journal guards the refresh token. */
 const unguardedTransportFailure = (result) =>

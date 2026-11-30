@@ -8,6 +8,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import {
@@ -29,9 +30,12 @@ import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtAgo, fmtNum, fmtUsd } from '@/lib/format'
 import {
   geminiAccountStatus,
+  geminiBusinessEvidenceValid,
   geminiEligibilityNotice,
+  geminiEvidenceDetail,
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
+  geminiQuotaLabel,
 } from '@/lib/gemini-account-status'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
@@ -60,8 +64,12 @@ import {
 import { vmCostLedger, vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { StatusMark } from '@/components/status-mark'
+import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
+import { meQueryOptions } from '@/features/auth/queries'
 import { IqHealthPill } from '@/features/gpt-iq/iq-badge'
+import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import {
   SchedulableSwitch,
@@ -71,6 +79,7 @@ import { riskFg, RISK_SOLID, riskLevel } from '@/features/vm/usage-meter'
 import { PlatformMark } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
+import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
 import {
   emptyZoneCounts,
   GEMINI_EVIDENCE_ZONES,
@@ -87,7 +96,7 @@ import { windowTiming } from '@/features/vm/window-timing'
 
 /** 行内点到这些元素时不切换展开。 */
 const ROW_INTERACTIVE =
-  'button, a, input, select, textarea, label, [role="switch"], [role="menuitem"], [data-row-stop]'
+  'button, a, input, select, textarea, label, [role="switch"], [role="checkbox"], [role="menuitem"], [data-row-stop]'
 
 /**
  * 固定网格：一行 38px，主读数常显，次要信息（邮箱、代理、成功数、倒计时、
@@ -96,6 +105,11 @@ const ROW_INTERACTIVE =
 const GRID: CSSProperties = {
   gridTemplateColumns:
     '34px minmax(240px,1.5fr) minmax(250px,1.3fr) minmax(244px,1.12fr) repeat(3,minmax(104px,0.55fr)) 48px 46px 40px 40px 80px 60px 62px 64px 56px',
+}
+
+const GRID_SELECT: CSSProperties = {
+  gridTemplateColumns:
+    '34px 34px minmax(240px,1.5fr) minmax(250px,1.3fr) minmax(244px,1.12fr) repeat(3,minmax(104px,0.55fr)) 48px 46px 40px 40px 80px 60px 62px 64px 56px',
 }
 
 /** 悬停才出现的次要信息。 */
@@ -138,16 +152,25 @@ function geminiSchedSummary(vm: Vm): {
     lastInference?.state === 'failed'
       ? geminiInferenceErrorAction(lastInference.error_code)
       : null
-  const at = lastInference?.finished_at ?? lastInference?.started_at
-  const age = at ? fmtAgo(at) || at : ''
-  const run = lastInference
-    ? [lastInference.model, age].filter(Boolean).join(' · ')
+  const business = geminiBusinessEvidenceValid(environment)
+    ? environment.last_business_success
     : null
+  const at =
+    business?.finished_at ??
+    lastInference?.finished_at ??
+    lastInference?.started_at
+  const age = at ? fmtAgo(at) || at : ''
+  const run = business
+    ? ['业务', business.model, age].filter(Boolean).join(' · ')
+    : lastInference
+      ? [lastInference.model, age].filter(Boolean).join(' · ')
+      : null
   const warnText = notice?.label ?? failed
   const aside = blocker ? authorization.text : modelsLabel
   const title = [
     status.tone.text,
     authorization.text,
+    status.accountCheck,
     modelsLabel,
     blocker ??
       (environment.auth_state === 'authorized' ? '候选条件已满足' : null),
@@ -158,13 +181,24 @@ function geminiSchedSummary(vm: Vm): {
     notice ? `${notice.label}：${notice.action}` : null,
     [inference.text, run, failed].filter(Boolean).join(' · '),
     failureAction,
-    '仅显示最近一次宿主推理，不代表公共 API 端到端验证',
+    geminiEvidenceDetail(environment),
+    geminiQuotaLabel(environment),
+    environment.quota_status?.exhausted_models.join('、'),
+    environment.quota_status?.checked_at
+      ? `额度更新时间：${environment.quota_status.checked_at}`
+      : null,
+    environment.quota_status?.reset_at
+      ? `最早已知额度恢复时间：${environment.quota_status.reset_at}`
+      : null,
+    '授权检查、模型发现与推理完成是不同证据；额度按账号启用模型汇总，API Key 限制另计',
+    '5H/7D 百分比是最紧张窗口的已用比例，不代表整个账号额度',
   ]
     .filter(Boolean)
     .join('\n')
   const text =
     vm.restriction_text ||
     blocker ||
+    geminiQuotaLabel(environment) ||
     (environment.auth_state === 'disabled'
       ? '已停用'
       : environment.schedulable === false
@@ -222,13 +256,15 @@ function SchedCell({ vm }: { vm: Vm }) {
         )}
         title={
           levelOk
-            ? `${manual ? '手动指定' : '自动分配'}的优先级，数字越大越优先`
+            ? `${manual ? '手动（manual）' : '自动（auto）'} · 有效值 ${level}（1–10，数字越大越优先）`
             : '没有调度优先级'
         }
       >
         P{levelOk ? level : '—'}
-        {levelOk && manual ? (
-          <small className='ml-0.5 font-sans font-semibold'>手</small>
+        {levelOk ? (
+          <small className='ml-0.5 font-sans font-semibold'>
+            {manual ? '手' : '自'}
+          </small>
         ) : null}
       </span>
       {reason ? (
@@ -392,10 +428,10 @@ type RowData = {
   hReq: number
   win: Partial<Record<WindowKey, WindowReadout>>
   today: number
-  seatsUsed: number
+  seatsUsed: number | null
   seatsMax: number | null
-  queue: number
-  inflight: number
+  queue: number | null
+  inflight: number | null
   spend: number
   tokens: number
   perReq: number | null
@@ -415,10 +451,12 @@ function rowData(vm: Vm, accounts?: UsageAccountRow[]): RowData {
     hReq: h.req,
     win,
     today: vmTodayStats(vm, accounts).req,
-    seatsUsed: Number(vm.seats_used) || 0,
+    seatsUsed:
+      vm.gemini && vm.seats_used == null ? null : Number(vm.seats_used) || 0,
     seatsMax: vm.seats_max == null ? null : Number(vm.seats_max),
-    queue: Number(vm.queue_depth) || 0,
-    inflight: vmRequestingCount(vm),
+    queue:
+      vm.gemini && vm.queue_depth == null ? null : Number(vm.queue_depth) || 0,
+    inflight: vm.gemini && vm.inflight == null ? null : vmRequestingCount(vm),
     spend: d7.cost,
     tokens: d7.tokens,
     perReq: week.req > 0 && d7.cost ? d7.cost / week.req : null,
@@ -446,7 +484,8 @@ const SORT_VALUE: Record<SortKey, (r: RowData) => number | null> = {
   '7d': (r) => r.win['7d']?.pct ?? null,
   fable: (r) => r.win.fable?.pct ?? null,
   today: (r) => r.today,
-  seats: (r) => (r.seatsMax ? r.seatsUsed / r.seatsMax : null),
+  seats: (r) =>
+    r.seatsMax && r.seatsUsed != null ? r.seatsUsed / r.seatsMax : null,
   queue: (r) => r.queue,
   inflight: (r) => r.inflight,
   spend: (r) => r.spend,
@@ -498,7 +537,7 @@ const COLS: Col[] = [
     cell: (r) => (r.today ? fmtNum(r.today) : <span className={TERT}>0</span>),
   },
   {
-    label: '席位',
+    label: '执行位/在途',
     sort: 'seats',
     num: true,
     cell: (r) =>
@@ -507,13 +546,14 @@ const COLS: Col[] = [
       ) : (
         <span
           className={cn(
-            r.seatsUsed >= r.seatsMax &&
+            r.seatsUsed != null &&
+              r.seatsUsed >= r.seatsMax &&
               r.seatsMax > 0 &&
               'font-semibold text-[color:var(--status-warn)]'
           )}
           title={seatTitle(r.vm)}
         >
-          {r.seatsUsed}/{r.seatsMax}
+          {r.seatsUsed ?? '—'}/{r.seatsMax}
         </span>
       ),
   },
@@ -522,7 +562,11 @@ const COLS: Col[] = [
     sort: 'queue',
     num: true,
     cell: (r) =>
-      r.queue ? (
+      r.queue == null ? (
+        <span className={TERT} title='未上报排队数'>
+          —
+        </span>
+      ) : r.queue ? (
         <b className='text-[color:var(--status-warn)]'>{r.queue}</b>
       ) : (
         <span className={TERT}>0</span>
@@ -532,7 +576,14 @@ const COLS: Col[] = [
     label: '请求中',
     sort: 'inflight',
     num: true,
-    cell: (r) => (r.inflight ? r.inflight : <span className={TERT}>0</span>),
+    cell: (r) =>
+      r.inflight == null ? (
+        <span className={TERT}>—</span>
+      ) : r.inflight ? (
+        r.inflight
+      ) : (
+        <span className={TERT}>0</span>
+      ),
   },
   {
     label: '7 天窗口花费',
@@ -565,6 +616,10 @@ const COLS: Col[] = [
 ]
 
 function ProdCell({ vm }: { vm: Vm }) {
+  const me = useQuery(meQueryOptions())
+  const actions = useVmActions()
+  const isAfoMode =
+    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
   const tier = claudeTier(vm)
   const plan = vm.gemini ? vm.gemini.account?.plan || 'Gemini' : tier.label
   const crag =
@@ -603,6 +658,38 @@ function ProdCell({ vm }: { vm: Vm }) {
       >
         {vm.gemini ? 'CRAGAnti' : crag ? 'crag' : '默认'}
       </span>
+      {vm.warmup ? (
+        <span
+          className={cn(
+            'shrink-0 rounded-[3px] px-1 font-mono text-[10px] leading-[1.5] font-semibold',
+            vm.warmup.phase === 'abnormal'
+              ? 'bg-red-200 text-red-900 dark:bg-red-400/20 dark:text-red-300'
+              : vm.warmup.phase === 'paused'
+                ? 'bg-amber-200 text-amber-900 dark:bg-amber-400/20 dark:text-amber-300'
+                : 'bg-sky-200 text-sky-900 dark:bg-sky-400/20 dark:text-sky-300'
+          )}
+          title={`预热中 · ${vm.warmup.accumulated_minutes}min · 目标 ${vm.warmup.target_rpm} RPM${vm.warmup.last_fatal_at ? ` · 近窗致命错误 ${vm.warmup.last_fatal_at}` : ''}`}
+        >
+          预热
+        </span>
+      ) : null}
+      <NodePoolBadges
+        pools={vm.pools}
+        maxVisible={1}
+        compact
+        className='shrink-0'
+      />
+      <GeminiMockBadge vm={vm} compact />
+      <SupplierBadge
+        vm={vm}
+        compact
+        showUntagged={isAfoMode}
+        onClick={
+          actions.openSupplierTag
+            ? () => actions.openSupplierTag?.(vm)
+            : undefined
+        }
+      />
       <span
         className={cn(
           'min-w-0 flex-1 truncate text-[11.5px] text-muted-foreground',
@@ -645,6 +732,8 @@ type Agg = {
   used: number
   cap: number
   queue: number
+  unknownQueue: number
+  unknownSeats: number
   queued: number
   iqNormal: number
   iqDegraded: number
@@ -663,6 +752,8 @@ function aggregate(rows: RowData[]): Agg {
     used: 0,
     cap: 0,
     queue: 0,
+    unknownQueue: 0,
+    unknownSeats: 0,
     queued: 0,
     iqNormal: 0,
     iqDegraded: 0,
@@ -675,9 +766,11 @@ function aggregate(rows: RowData[]): Agg {
     a.req += r.hReq
     a.today += r.today
     a.spend += r.spend
-    a.used += r.seatsUsed
+    a.used += r.seatsUsed ?? 0
     a.cap += r.seatsMax ?? 0
-    a.queue += r.queue
+    a.queue += r.queue ?? 0
+    if (r.queue == null) a.unknownQueue++
+    if (r.seatsUsed == null) a.unknownSeats++
     if (r.queue) a.queued++
     if (isCodexVm(r.vm) && r.vm.iq_check) {
       const iq = r.vm.iq_check
@@ -793,19 +886,31 @@ function SummaryBar({ a }: { a: Agg }) {
         x={a.top ? `最高 ${a.top.vm.id} ${fmtUsd(a.top.spend, 0)}` : ''}
       />
       <Kpi
-        k='席位占用'
+        k='执行位占用'
         v={
           <>
-            {a.used}
+            {a.unknownSeats ? '—' : a.used}
             <span className='text-muted-foreground'>/{a.cap}</span>
           </>
         }
-        x={a.cap ? `${Math.round((a.used / a.cap) * 100)}%` : ''}
+        x={
+          a.unknownSeats
+            ? `${a.unknownSeats} 台未上报`
+            : a.cap
+              ? `${Math.round((a.used / a.cap) * 100)}%`
+              : ''
+        }
       />
       <Kpi
         k='排队'
-        v={a.queue}
-        x={a.queued ? `${a.queued} 台有排队` : '无排队'}
+        v={a.unknownQueue ? '—' : a.queue}
+        x={
+          a.unknownQueue
+            ? `${a.unknownQueue} 台未上报`
+            : a.queued
+              ? `${a.queued} 台有排队`
+              : '无排队'
+        }
         tone={a.queue ? 'text-[color:var(--status-warn)]' : undefined}
       />
       {geminiZones.length > 0 ? (
@@ -856,11 +961,13 @@ export function VmTable({
   vms,
   accounts,
   zoom = 100,
+  selection,
 }: {
   vms: Vm[]
   accounts?: UsageAccountRow[]
   /** 列表放大，100–200。100 为原尺寸。 */
   zoom?: number
+  selection?: VmBatchSelection
 }) {
   const actions = useVmActions()
   const now = useNow()
@@ -922,6 +1029,10 @@ export function VmTable({
   const onRowClick = (e: MouseEvent<HTMLDivElement>, vm: Vm) => {
     if ((e.target as HTMLElement).closest(ROW_INTERACTIVE)) return
     if (String(window.getSelection?.() ?? '')) return
+    if (selection) {
+      selection.onToggle(vm.id, e.shiftKey)
+      return
+    }
     toggle(vm.id)
   }
   const onRowKey = (e: KeyboardEvent<HTMLDivElement>, vm: Vm) => {
@@ -929,6 +1040,9 @@ export function VmTable({
     if (e.key === 'Enter' && e.shiftKey) {
       e.preventDefault()
       actions.openDetail(vm)
+    } else if (selection && e.key === ' ') {
+      e.preventDefault()
+      selection.onToggle(vm.id, e.shiftKey)
     } else if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
       toggle(vm.id)
@@ -950,6 +1064,14 @@ export function VmTable({
   }
 
   const stickyLeft = 'sticky z-[2] bg-[var(--row-bg)]'
+  const gridStyle = selection ? GRID_SELECT : GRID
+  const allRowIds = rows.map((r) => r.vm.id)
+  const selectedRowCount = selection
+    ? allRowIds.filter((id) => selection.selectedIds.has(id)).length
+    : 0
+  const allSelected =
+    allRowIds.length > 0 && selectedRowCount === allRowIds.length
+  const someSelected = selectedRowCount > 0 && !allSelected
   return (
     <div className='space-y-2'>
       <SummaryBar a={total} />
@@ -971,7 +1093,7 @@ export function VmTable({
         className='group/tbl overflow-x-auto rounded-lg border border-border/60 bg-card text-[12.5px]'
       >
         <div
-          className='min-w-[1462px]'
+          className={selection ? 'min-w-[1496px]' : 'min-w-[1462px]'}
           role='table'
           aria-label='槽位列表'
           style={zoom === 100 ? undefined : { zoom: zoom / 100 }}
@@ -979,14 +1101,42 @@ export function VmTable({
           <div
             role='row'
             className='sticky top-0 z-[6] grid h-8 border-b bg-muted/40 text-[11.5px] text-muted-foreground [--row-bg:var(--card)]'
-            style={GRID}
+            style={gridStyle}
           >
-            <div role='columnheader' className={cn(stickyLeft, 'left-0')}>
+            {selection ? (
+              <div
+                role='columnheader'
+                className={cn(
+                  stickyLeft,
+                  'left-0 flex items-center justify-center'
+                )}
+              >
+                <Checkbox
+                  aria-label='全选当前列表槽位'
+                  className='data-[state=indeterminate]:border-primary data-[state=indeterminate]:bg-primary/20 data-[state=indeterminate]:text-primary'
+                  checked={
+                    allSelected ? true : someSelected ? 'indeterminate' : false
+                  }
+                  disabled={allRowIds.length === 0}
+                  onCheckedChange={() =>
+                    selection.onToggleMany?.(allRowIds, !allSelected)
+                  }
+                />
+              </div>
+            ) : null}
+            <div
+              role='columnheader'
+              className={cn(stickyLeft, selection ? 'left-[34px]' : 'left-0')}
+            >
               <span className='sr-only'>详情页</span>
             </div>
             <div
               role='columnheader'
-              className={cn(stickyLeft, 'left-[34px] flex items-center px-2')}
+              className={cn(
+                stickyLeft,
+                selection ? 'left-[68px]' : 'left-[34px]',
+                'flex items-center px-2'
+              )}
             >
               槽位
             </div>
@@ -1085,7 +1235,7 @@ export function VmTable({
                         </b>
                       </span>
                       <span>
-                        席位{' '}
+                        执行位{' '}
                         <b className='font-mono text-foreground'>
                           {sec.agg.used}/{sec.agg.cap}
                         </b>
@@ -1095,6 +1245,27 @@ export function VmTable({
                           已折叠
                         </span>
                       ) : null}
+                      {selection?.onToggleMany
+                        ? (() => {
+                            const secIds = sec.rows.map((r) => r.vm.id)
+                            const secAll =
+                              secIds.length > 0 &&
+                              secIds.every((id) =>
+                                selection.selectedIds.has(id)
+                              )
+                            return (
+                              <button
+                                type='button'
+                                className='rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10'
+                                onClick={() =>
+                                  selection.onToggleMany?.(secIds, !secAll)
+                                }
+                              >
+                                {secAll ? '取消本组' : '全选本组'}
+                              </button>
+                            )
+                          })()
+                        : null}
                     </div>
                   </div>
                 ) : null}
@@ -1103,6 +1274,8 @@ export function VmTable({
                   : sec.rows.map((r) => {
                       const vm = r.vm
                       const open = expanded.has(vm.id)
+                      const selected =
+                        selection?.selectedIds.has(vm.id) ?? false
                       const label = vm.gemini
                         ? poolStatus(vm).text
                         : scheduleStateLabel(vm)
@@ -1118,24 +1291,62 @@ export function VmTable({
                             role='row'
                             tabIndex={0}
                             aria-expanded={open}
-                            aria-label={`${vm.id}，${label}。Enter 展开明细，Shift+Enter 打开详情`}
+                            aria-selected={selection ? selected : undefined}
+                            aria-label={
+                              selection
+                                ? `${vm.id}，${label}。点击或按空格切换勾选`
+                                : `${vm.id}，${label}。Enter 展开明细，Shift+Enter 打开详情`
+                            }
                             className={cn(
                               'group relative grid h-[38px] cursor-pointer border-b border-[color:var(--hairline)] bg-[var(--row-bg)] outline-none [--row-bg:var(--card)] hover:[--row-bg:color-mix(in_oklab,var(--muted)_55%,var(--card))] focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-[4] focus-visible:after:border-2 focus-visible:after:border-ring',
                               open &&
-                                '[--row-bg:color-mix(in_oklab,var(--muted)_75%,var(--card))]'
+                                '[--row-bg:color-mix(in_oklab,var(--muted)_75%,var(--card))]',
+                              selected &&
+                                '[--row-bg:color-mix(in_oklab,var(--primary)_12%,var(--card))]'
                             )}
-                            style={GRID}
+                            style={gridStyle}
                             onClick={(e) => onRowClick(e, vm)}
                             onKeyDown={(e) => onRowKey(e, vm)}
                           >
+                            {selection ? (
+                              <div
+                                role='cell'
+                                className={cn(
+                                  stickyLeft,
+                                  'left-0 flex items-center justify-center',
+                                  max &&
+                                    'shadow-[inset_2px_0_0_var(--tier-max-border)]',
+                                  vm.gemini &&
+                                    'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
+                                )}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  selection.onToggle(vm.id, e.shiftKey)
+                                }}
+                              >
+                                <Checkbox
+                                  checked={selected}
+                                  aria-label={`选择 ${vm.name || vm.id}`}
+                                  tabIndex={-1}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    selection.onToggle(vm.id, e.shiftKey)
+                                  }}
+                                />
+                              </div>
+                            ) : null}
                             <div
                               role='cell'
                               className={cn(
                                 stickyLeft,
-                                'left-0 flex items-center justify-center',
-                                max &&
+                                selection
+                                  ? 'left-[34px] flex items-center justify-center'
+                                  : 'left-0 flex items-center justify-center',
+                                !selection &&
+                                  max &&
                                   'shadow-[inset_2px_0_0_var(--tier-max-border)]',
-                                vm.gemini &&
+                                !selection &&
+                                  vm.gemini &&
                                   'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
                               )}
                             >
@@ -1155,7 +1366,8 @@ export function VmTable({
                               role='cell'
                               className={cn(
                                 stickyLeft,
-                                'left-[34px] flex min-w-0 items-center gap-1.5 overflow-hidden px-2 whitespace-nowrap',
+                                selection ? 'left-[68px]' : 'left-[34px]',
+                                'flex min-w-0 items-center gap-1.5 overflow-hidden px-2 whitespace-nowrap',
                                 dim && 'opacity-50'
                               )}
                             >

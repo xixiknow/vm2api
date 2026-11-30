@@ -286,6 +286,63 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
       )
     }
 
+    // 5b. codex_slot_runtime (Codex high-frequency quota/park/health table; never stores raw tokens)
+    const insCodexRt = db.prepare(`
+      INSERT INTO codex_slot_runtime (
+        vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type,
+        subscription_active_until, extra_json, credits_json, reset_credits_json,
+        window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at,
+        limited_until_ms, temp_unschedulable_until_ms, temp_unschedulable_reason,
+        refresh_error, refresh_error_at, usage_updated_at, updated_at
+      ) VALUES (${Array(21).fill('?').join(', ')})
+    `)
+    insCodexRt.run(
+      'vm-01',
+      'acct-codex-01',
+      'codex1@mock.local',
+      'plus',
+      'plus',
+      new Date(nowMs + 20 * dayMs).toISOString(),
+      JSON.stringify({ codex_5h_used_percent: 25, codex_7d_used_percent: 40 }),
+      JSON.stringify({ has_credits: true, unlimited: false, balance: '12.50' }),
+      JSON.stringify({ available_count: 1, credits: [{ expires_at: new Date(nowMs + 7 * dayMs).toISOString() }] }),
+      JSON.stringify({ '5h': [{ t: nowMs - hourMs, u: 0.25 }] }),
+      25,
+      40,
+      new Date(nowMs + 2 * hourMs).toISOString(),
+      new Date(nowMs + 5 * dayMs).toISOString(),
+      null,
+      null,
+      null,
+      null,
+      null,
+      nowIso,
+      nowIso,
+    )
+    insCodexRt.run(
+      'vm-02',
+      'acct-codex-02',
+      'codex2@mock.local',
+      'pro',
+      'pro',
+      null,
+      JSON.stringify({ codex_5h_used_percent: 100, codex_7d_used_percent: 65 }),
+      null,
+      null,
+      null,
+      100,
+      65,
+      new Date(nowMs + hourMs).toISOString(),
+      new Date(nowMs + 3 * dayMs).toISOString(),
+      nowMs + hourMs,
+      nowMs + hourMs,
+      'quota_5h_local',
+      null,
+      null,
+      nowIso,
+      nowIso,
+    )
+
     // 6. vm_pools & 7. vm_pool_members (often empty in prod!)
     const insPool = db.prepare(
       'INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
@@ -987,6 +1044,98 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
     )
     insGemOwner.run('gemini-alice-1', 'u_alice', nowIso)
     insGemOwner.run('gemini-alice-2', 'u_alice', nowIso)
+
+    // 30b. Unified scheduler center tables (071_scheduler_center)
+    const insSchedPool = db.prepare(`
+      INSERT INTO scheduler_pools (
+        id, slug, name, description, enabled, provider_scope, plan_tags_json,
+        pool_role, system_prompt_mode, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    insSchedPool.run(
+      'pool_alpha',
+      'alpha-pool',
+      'AlphaPool',
+      'Primary Anthropic pool',
+      1,
+      'anthropic',
+      '["max_20x"]',
+      'primary',
+      'official',
+      nowIso,
+      nowIso,
+    )
+    insSchedPool.run(
+      'pool_google',
+      'google-pool',
+      'GooglePool',
+      'Google Gemini pool',
+      1,
+      'google',
+      '["gemini_ultra"]',
+      'standard',
+      'passthrough',
+      nowIso,
+      nowIso,
+    )
+
+    const insSchedMember = db.prepare(`
+      INSERT INTO scheduler_pool_members (
+        pool_id, node_type, node_id, enabled, member_role, weight_tier_override, sub_weight_override,
+        member_order, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    insSchedMember.run('pool_alpha', 'claude_vm', 'vm-01', 1, 'active', 8, 20, 0, nowIso, nowIso)
+    insSchedMember.run('pool_google', 'gemini_env', 'gemini-alice-1', 1, 'active', 7, 10, 0, nowIso, nowIso)
+
+    const insKeyPoolBinding = db.prepare(
+      'INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at) VALUES (?, ?, ?, ?)',
+    )
+    insKeyPoolBinding.run('key_alice_1', 'pool_alpha', 1, nowIso)
+
+    const insSchedSticky = db.prepare(`
+      INSERT INTO scheduler_sticky_bindings (
+        scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
+        stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    insSchedSticky.run(
+      'machine',
+      'pool_alpha',
+      'claude',
+      'mach_mock_1',
+      'claude_vm',
+      'vm-01',
+      'mach_mock_1',
+      0,
+      nowMs - 60_000,
+      nowMs,
+      nowMs + 604_800_000,
+      5,
+      1,
+    )
+    insSchedSticky.run(
+      'session',
+      'pool_alpha',
+      'claude',
+      '11111111-1111-4111-8111-111111111111',
+      'claude_vm',
+      'vm-01',
+      'mach_mock_1',
+      0,
+      nowMs - 30_000,
+      nowMs,
+      nowMs + 86_400_000,
+      2,
+      1,
+    )
+
+    const insSchedPenalty = db.prepare(`
+      INSERT INTO scheduler_node_penalties (
+        node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `)
+    insSchedPenalty.run('claude_vm', 'vm-02', 'claude-sonnet-4-5', 'rate_limit_429', nowMs + 120_000, 1, nowIso)
 
     // 31. usage_logs, 32. request_attempts, 33. request_log_debug
     const insUsage = db.prepare(`

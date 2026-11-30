@@ -96,7 +96,7 @@ export function GeminiTestPanel({
       : isOAuth && environment.oauth_imported
         ? '已导入 OAuth 凭据，仍需在「账号」完成官方 Google 授权后再测试。'
         : !environment.proxy_id || environment.proxy_ready === false
-          ? '请在「代理」绑定可用的 IPv4 SOCKS5 代理。'
+          ? '请在「代理」绑定可用的 SOCKS5 / HTTP 代理。'
           : null
   const licenseBlocked =
     !unavailable &&

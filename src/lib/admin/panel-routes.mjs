@@ -44,6 +44,7 @@ import {
   readJevConfig,
   resumeJevKeys,
 } from '../protocol/jev-intercept.mjs'
+import { invalidateRiskBanCache } from '../protocol/intercept-gate.mjs'
 import { JevUsageRepo } from '../db/repos/jev-usage-repo.mjs'
 import { RefusalGuardsRepo } from '../db/repos/refusal-guards-repo.mjs'
 import { RefusalDeviceBlocksRepo } from '../db/repos/refusal-device-blocks-repo.mjs'
@@ -112,7 +113,7 @@ import {
   standardSeedPolicy,
 } from '../protocol/seed-policy.mjs'
 
-import { runVmTestChat, resolveTestModels, syncCodexCatalog } from './vm-test-chat.mjs'
+import { resolveSelfLoopbackBaseUrl, resolveTestModels, runVmTestChat, syncCodexCatalog } from './vm-test-chat.mjs'
 import { VmTestScheduleError } from './vm-test-schedule.mjs'
 import { readCatalogSync, syncClaudeCatalog, syncGptCatalog, syncGeminiCatalog } from './catalog-monitor.mjs'
 import { setPriceOverride, listPriceOverrides, syncModelsDev } from './price-catalog.mjs'
@@ -123,6 +124,7 @@ import {
   assertVmScope,
   keyTierPolicyFromRecord,
   normalizeGroupType,
+  normalizeKeyPoolBindingInput,
   normalizeKeyScope,
   normalizeMultiTierKeyConfig,
 } from './key-scope.mjs'
@@ -134,13 +136,33 @@ import {
   vmPoolHttpStatus,
   vmPoolsFor,
 } from './vm-pools.mjs'
+import { SchedulerPoolsRepo } from '../db/repos/scheduler-pools-repo.mjs'
+import {
+  createSchedulerPoolsHandler,
+  enrichApiKeyViewsWithPools,
+  syncVmPoolToSchedulerPool,
+} from './scheduler-pools-routes.mjs'
 import { publicEndpointView, fetchUpstreamModels, API_ENDPOINT_PRESETS } from './api-endpoints.mjs'
 import { runAnthropicConsole, resolveConsoleProxyUrl, savedEndpointKey } from './anthropic-console.mjs'
 import { publicUserView } from './panel-users.mjs'
 import { authorizePanelRoute, mePayload, panelIdentity } from './panel-acl.mjs'
 import { INTEGRATION_DELEGATED, handleIntegrationAdminRoute } from './integration-routes.mjs'
 import { IntegrationTokenStore } from './integration-tokens.mjs'
-import { callGeminiHost, createGeminiPanelHandler, geminiProxyFor, isGeminiPanelPath } from '../gemini/routes.mjs'
+import {
+  AfoBackendModeStore,
+  hasCragDebian13ErofsAssets,
+  resolveDefaultAnthropicRuntime,
+} from '../afo/backend-mode.mjs'
+import { attachSupplierFields, parseSupplierTagInput, SupplierTagStore } from '../afo/supplier-tags.mjs'
+import { GeminiMockStore } from '../afo/gemini-mock.mjs'
+import { applyAfoVmPatchFields, handleAfoPanelRoute, validateAfoVmPatchFields } from '../afo/integration-ext.mjs'
+import {
+  callGeminiHost,
+  createGeminiPanelHandler,
+  geminiProxyEgressOptionsFor,
+  geminiProxyFor,
+  isGeminiPanelPath,
+} from '../gemini/routes.mjs'
 import {
   denyIfUserCannotDeleteVm,
   denyIfUserMissesKey,
@@ -237,12 +259,16 @@ import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
 import * as panel from './panel-api.mjs'
 import { GATEWAY_CAPABILITIES } from '../vm/execution-context.mjs'
 import { withVmLock, atomicWriteJson, isValidVmId, invalidateVmSlotReadCache } from '../vm/vm-file.mjs'
+import { graduateWarmup, normalizeWarmupConfig, startWarmup, warmupOf, warmupSummary } from '../pool/account-warmup.mjs'
+import { successCountSince } from '../pool/warmup-monitor.mjs'
 import { snapshotDatabaseMetricsAsync } from '../db/database-metrics.mjs'
 import { queryActiveUsage } from '../oauth/active-usage-query.mjs'
 import { getUsageCache } from '../oauth/usage-cache.mjs'
-import { getDb, getDbEngine, getDbPath, getPgPool } from '../db/database.mjs'
+import { DB_INSTANCE_ID, getDb, getDbEngine, getDbPath, getPgPool, isDbOpen } from '../db/database.mjs'
+import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
 import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
-import { getCacheRuntime } from '../cache/index.mjs'
+import { computeEtag, matchesEtag } from '../cache/cache-client.mjs'
+import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import {
   readLocalVersion,
   loadChangelog,
@@ -263,6 +289,7 @@ import {
   hasKernelInstallSafetyHold,
   installKernelTargets,
   cancelKernelInstall,
+  cancelAllKernelInstalls,
   listActiveKernelInstalls,
   releaseKernelInstallSafetyHold,
   retainKernelInstallSafetyHold,
@@ -276,12 +303,14 @@ import { DEFAULT_MAX_REQUEST_BYTES, reloadActiveVm } from '../core/config.mjs'
 import {
   OS_CATALOG,
   kernelForIndex,
+  normalizeOsKernel,
   normalizeTimezone,
   nextNumericIndex,
   padVm,
   discardSlotContainer,
   STANDARD_LOCALE,
 } from '../vm/vm-runtime.mjs'
+import { isCragDebian13Kernel } from '../vm/custom-os-runtime.mjs'
 import {
   startSlotReady,
   reloadSlotReady,
@@ -329,8 +358,14 @@ import {
   takenFingerprintKeys,
   writeGuestMachineIdFile,
 } from '../identity/workstation-fingerprint.mjs'
-import { assignComputerFingerprint } from '../identity/slot-computer.mjs'
+import {
+  assignComputerFingerprint,
+  fingerprintDir,
+  pushLiveSlotTimezoneSync,
+  syncSlotIdentityTimezoneAndPreset,
+} from '../identity/slot-computer.mjs'
 import { runFleetUpdate, fleetStatus } from '../vm/fleet-update.mjs'
+import { reconcileFleet } from '../vm/fleet-reconcile.mjs'
 import {
   captureWrapSample,
   cragTargetArch,
@@ -351,9 +386,12 @@ import { readRawBody as defaultReadRawBody } from '../http/respond.mjs'
 import { corsHeadersForRequest } from '../http/cors.mjs'
 import {
   createCragShopHandler,
+  createGeminiCragShopHandler,
   cragShopRoute,
+  geminiCragShopRoute,
   isCragDeviceShopPath,
   isCragShopPath,
+  isGeminiCragShopPath,
   sameOriginPost,
 } from './crag-shop.mjs'
 import { createCragSubscriptionHandler, cragSubscriptionRoute } from './crag-subscription-routes.mjs'
@@ -379,7 +417,7 @@ import {
 } from '../vm/crag-license.mjs'
 import { applyNativeTelemetry } from '../vm/fleet-update.mjs'
 import { codexKernelHealth } from '../transport/codex-kernel-client.mjs'
-import { normalizeHealthProbeConfig } from './health-probe.mjs'
+import { listPlatformCatalogModels, normalizeHealthProbeConfig } from './health-probe.mjs'
 import { normalizeUsageProbeConfig } from '../oauth/usage-probe-monitor.mjs'
 import {
   isNotifyChannel,
@@ -531,6 +569,7 @@ async function commitImportedCodexVm({
   account,
   catalogClientVersion = 'auto',
   routingConfig = {},
+  poolScheduler = null,
 }) {
   const wasCodex = isCodexVm(existing)
   const previousPolicy = existing.policy && typeof existing.policy === 'object' ? existing.policy : {}
@@ -593,6 +632,8 @@ async function commitImportedCodexVm({
     // 凭证换新同时清进程内存 hold（含 grant-death 的 MAX_SAFE_INTEGER 永久占位），
     // 否则复活号磁盘健康但调度层恒 cooldown，直到进程重启才回池。
     clearOpenAIAccountHold(existing.id)
+    // The Rust scheduler keeps its own penalty for a revoked grant; clear it too (#2086).
+    poolScheduler?.unrestCodexNode?.(existing.id)
   }
   let catalog = null
   try {
@@ -802,10 +843,55 @@ function slotProxyHint(px = {}, label = null) {
   return label ? `${label} · ${endpoint}` : endpoint
 }
 
+const PANEL_STATUS_SYM = Symbol('panelStatus')
+
 export function createPanelHandler(ctx) {
-  const json = (res, ...args) => (res?._integrationJson || ctx.json)(res, ...args)
+  const json = (res, status, ...args) => {
+    if (res && typeof res === 'object') res[PANEL_STATUS_SYM] = status
+    return (res?._integrationJson || ctx.json)(res, status, ...args)
+  }
   const readBody = (req, ...args) => (req?._integrationReadBody || ctx.readBody)(req, ...args)
+  const resolvePanelDb = () => {
+    try {
+      return ctx.apiKeyStore?.db || ctx.getDb?.() || (isDbOpen() ? getDb() : null)
+    } catch {
+      return null
+    }
+  }
+  const cacheScopeOf = (db = resolvePanelDb()) => {
+    if (db && isDbOpen() && db === getDb()) {
+      return db.engine === 'postgres' ? 'pg' : db[DB_INSTANCE_ID] || 'sqlite'
+    }
+    return db?.[DB_INSTANCE_ID] || ctx.cfg?.paths?.project || 'isolated'
+  }
+  const sendCachedJson = (req, res, status, payload, { etag = null, cacheStatus = null } = {}) => {
+    const tag = etag || computeEtag(payload)
+    if (typeof res?.setHeader === 'function') {
+      res.setHeader('ETag', tag)
+      res.setHeader('Cache-Control', 'private, no-cache')
+      if (cacheStatus) res.setHeader('X-Snapshot-Cache', cacheStatus)
+    }
+    const inm = req?.headers?.['if-none-match']
+    if (inm && matchesEtag(inm, tag) && typeof res?.writeHead === 'function' && typeof res?.end === 'function') {
+      if (res && typeof res === 'object') res[PANEL_STATUS_SYM] = 304
+      res.writeHead(
+        304,
+        corsHeadersForRequest(req, {
+          ETag: tag,
+          'Cache-Control': 'private, no-cache',
+          ...(cacheStatus ? { 'X-Snapshot-Cache': cacheStatus } : {}),
+        }),
+      )
+      res.end()
+      return true
+    }
+    return json(res, status, payload)
+  }
   const integrationTokenStore = ctx.integrationTokenStore || new IntegrationTokenStore()
+  const isolatedDb = ctx.apiKeyStore?.db || null
+  const afoBackendModeStore = ctx.afoBackendModeStore || new AfoBackendModeStore(isolatedDb ? { db: isolatedDb } : {})
+  const supplierTagStore = ctx.supplierTagStore || new SupplierTagStore(isolatedDb ? { db: isolatedDb } : {})
+  const geminiMockStore = ctx.geminiMockStore || new GeminiMockStore(isolatedDb ? { db: isolatedDb } : {})
   const geminiPanel = createGeminiPanelHandler({
     json,
     readBody,
@@ -818,7 +904,13 @@ export function createPanelHandler(ctx) {
     geminiScheduler: ctx.geminiScheduler || null,
     panelUsers: ctx.panelUsers || null,
     requestLog: ctx.requestLog || null,
+    getRoutingConfig: () => ctx.routingConfig || {},
+    afoBackendModeStore,
+    supplierTagStore,
+    geminiMockStore,
+    ...(typeof ctx.callGeminiHost === 'function' ? { callHost: ctx.callGeminiHost } : {}),
     billingReady: Boolean(ctx.requestLog),
+    publicBaseUrl: ctx.cfg?.base_url || null,
   })
   // A checkout can change under a live Node process; report its boot version.
   const runningVersion = readLocalVersion(ctx.cfg?.paths?.project)
@@ -841,16 +933,28 @@ export function createPanelHandler(ctx) {
   const refreshCluster = ctx.refreshClusterSlotPayloads || refreshClusterSlotPayloads
   const requireAuth = (...args) => ctx.requireAuth(...args)
   const cfg = ctx.cfg
+  const isShopCurrentAdmin = (req) => {
+    const record = ctx.panelUsers.getByUsername(req.panelUser)
+    if (record) return record.enabled && record.role === 'admin' && req.panelBuyerOwner === `panel:${record.id}`
+    return req.panelBuyerOwner === `configured-admin:${req.panelUser}`
+  }
   const handleCragShop =
     ctx.handleCragShop ??
     createCragShopHandler({
       getDb: ctx.getDb,
       subscription: ctx.cragSubscription,
-      isCurrentAdmin: (req) => {
-        const record = ctx.panelUsers.getByUsername(req.panelUser)
-        if (record) return record.enabled && record.role === 'admin' && req.panelBuyerOwner === `panel:${record.id}`
-        return req.panelBuyerOwner === `configured-admin:${req.panelUser}`
-      },
+      isCurrentAdmin: isShopCurrentAdmin,
+      dataDir: cfg?.paths?.data,
+      publicBaseUrl: cfg?.base_url,
+      json,
+      readRawBody,
+    })
+  const handleGeminiCragShop =
+    ctx.handleGeminiCragShop ??
+    createGeminiCragShopHandler({
+      getDb: ctx.getDb,
+      subscription: ctx.geminiCragSubscription,
+      isCurrentAdmin: isShopCurrentAdmin,
       dataDir: cfg?.paths?.data,
       publicBaseUrl: cfg?.base_url,
       json,
@@ -862,6 +966,31 @@ export function createPanelHandler(ctx) {
     publicBaseUrl: cfg?.base_url,
     json,
     readRawBody,
+  })
+  const resolveSchedulerRuntime = () => {
+    if (typeof ctx.getSchedulerRuntime === 'function') return ctx.getSchedulerRuntime()
+    return typeof ctx.schedulerRuntime === 'function' ? ctx.schedulerRuntime() : ctx.schedulerRuntime || null
+  }
+  const notifySchedulerConfigChanged = (reason) => {
+    const rt = resolveSchedulerRuntime()
+    if (!rt || typeof rt.syncConfigNow !== 'function') return
+    void rt.syncConfigNow(reason).catch(() => {})
+  }
+  const handleSchedulerPools = createSchedulerPoolsHandler({
+    getDb: () => apiKeyStore?.db || ctx.getDb?.() || getDb(),
+    getRouting: () => ctx.routingConfig || {},
+    cfg,
+    apiKeyStore: ctx.apiKeyStore,
+    apiEndpointStore: ctx.apiEndpointStore,
+    accountQuota: ctx.accountQuota,
+    poolScheduler: () => ctx.poolScheduler,
+    geminiScheduler: () => ctx.geminiScheduler,
+    geminiSlotPrefs: ctx.geminiSlotPrefs || null,
+    geminiOwnersRepo: ctx.geminiOwnersRepo || null,
+    schedulerRuntime: resolveSchedulerRuntime,
+    writeSSEHeaders: ctx.writeSSEHeaders || null,
+    json,
+    readBody,
   })
   const routingConfigPath = ctx.routingConfigPath
   const stickyRouter = ctx.stickyRouter
@@ -924,6 +1053,7 @@ export function createPanelHandler(ctx) {
         account,
         catalogClientVersion: ctx.routingConfig?.codex?.catalog_client_version,
         routingConfig: ctx.routingConfig || {},
+        poolScheduler: ctx.poolScheduler,
       }),
     bringUpImportedVm,
     fillTimezoneFromExit,
@@ -985,7 +1115,10 @@ export function createPanelHandler(ctx) {
     if (!hasBoundExit(vm.proxy)) {
       startError = 'no_exit'
     } else {
-      const boot = await startSlotReady(vm, cfg.paths.project, { routing: ctx.routingConfig, bindSubscription })
+      const boot = await (ctx.startSlotReady || startSlotReady)(vm, cfg.paths.project, {
+        routing: ctx.routingConfig,
+        bindSubscription,
+      })
       vm = getVm(cfg.paths.project, id) || vm
       if (!boot?.ok) {
         startError = boot?.error || boot?.reason || 'runtime start failed'
@@ -1461,6 +1594,14 @@ export function createPanelHandler(ctx) {
       targetDataplane !== 'crag' &&
       !isCodexVm(desired) &&
       typeof ctx.cragSubscription?.releaseStoppedBinding === 'function'
+    if (!isCodexVm(desired) && isCragDebian13Kernel(desired.kernel) && targetDataplane !== 'crag') {
+      return {
+        ok: false,
+        id,
+        code: 'crag_debian13_crag_only',
+        error: 'crag-debian13 槽位仅支持 CRAG 推理数据面，不能切换为 cli-node/wrap',
+      }
+    }
     if (kernelSwitch && targetDataplane === 'crag' && targetVersion === 'v2') {
       if (isNativeNodeVm(desired)) {
         return { ok: false, id, code: 'native_crag_unsupported', error: 'crag 数据面暂不支持 macOS 原生节点' }
@@ -1756,6 +1897,7 @@ export function createPanelHandler(ctx) {
     ctx.routingConfig = previous
     ctx.healthMonitor?.setConfig(ctx.routingConfig.health_probe)
     ctx.usageProbeMonitor?.setConfig(ctx.routingConfig.usage_probe)
+    ctx.warmupMonitor?.setConfig(ctx.routingConfig.warmup)
     ctx.cragZombieGuard?.setConfig(ctx.routingConfig.crag_zombie_guard)
     ctx.notifyMonitor?.setConfig(ctx.routingConfig.notify)
     if (ctx.routingConfig.logging) {
@@ -1827,7 +1969,199 @@ export function createPanelHandler(ctx) {
     }
   }
 
-  return async function handlePanel(req, res, url) {
+  const shouldSyncSchedulerOnMutation = (method, pathname) => {
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return false
+    return (
+      pathname === '/admin/routing' ||
+      pathname === '/api/panel/routing' ||
+      pathname === '/api/panel/api-keys' ||
+      pathname.startsWith('/api/panel/api-keys/') ||
+      pathname === '/api/panel/api-endpoints' ||
+      pathname.startsWith('/api/panel/api-endpoints/') ||
+      pathname === '/api/panel/vms' ||
+      pathname.startsWith('/api/panel/vms/') ||
+      pathname === '/api/panel/refusal-guards' ||
+      pathname.startsWith('/api/panel/refusal-guards/') ||
+      pathname === '/api/panel/jev-intercept' ||
+      pathname.startsWith('/api/panel/jev-intercept/')
+    )
+  }
+
+  const isReadOnlyPanelPost = (method, pathname) => {
+    if (method !== 'POST') return false
+    if (
+      pathname === '/api/panel/login' ||
+      pathname === '/api/panel/login/totp' ||
+      pathname === '/api/panel/logout' ||
+      pathname === '/api/panel/scheduler/explain' ||
+      pathname === '/api/panel/api-endpoints/fetch-models' ||
+      pathname === '/api/panel/api/messages' ||
+      pathname === '/api/panel/anthropic/messages' ||
+      pathname === '/api/panel/jev-intercept/models' ||
+      pathname === '/api/panel/jev-intercept/probe' ||
+      pathname === '/api/panel/jev-intercept/quota' ||
+      pathname === '/api/panel/notify/test' ||
+      pathname === '/api/panel/notify/check'
+    ) {
+      return true
+    }
+    return (
+      /^\/api\/panel\/api-keys\/[^/]+\/reveal$/.test(pathname) ||
+      /^\/api\/panel\/proxies\/[^/]+\/reveal$/.test(pathname) ||
+      /^\/api\/panel\/api-endpoints\/[^/]+\/fetch-models$/.test(pathname) ||
+      /^\/api\/panel\/vms\/[^/]+\/(desktop-ticket|shell-ticket|test-chat|count-tokens)$/.test(pathname)
+    )
+  }
+
+  const invalidateCachesForPanelMutation = (method, pathname) => {
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return
+    if (isReadOnlyPanelPost(method, pathname)) return
+    // Pool & scheduler routes already invalidate with exact tables inside handleSchedulerPools.
+    if (
+      pathname === '/api/panel/pools' ||
+      pathname.startsWith('/api/panel/pools/') ||
+      pathname.startsWith('/api/panel/scheduler/')
+    ) {
+      return
+    }
+    const cache = getCacheRuntime()
+    let tables = ['settings']
+    let namespaces = ['panel']
+    let clearBilling = false
+    let clearUsers = false
+    let clearGroups = false
+    let clearPoolAccess = false
+    let clearNamesTable = null
+    let vmIdToClear = null
+    let riskBanKindToClear = null
+
+    if (
+      pathname === '/api/panel/vms' ||
+      pathname.startsWith('/api/panel/vms/') ||
+      pathname.startsWith('/admin/vms/') ||
+      pathname.startsWith('/admin/vm/') ||
+      pathname === '/api/panel/dataplane' ||
+      pathname === '/api/panel/fleet/reconcile' ||
+      pathname.startsWith('/api/panel/kernels/') ||
+      pathname.startsWith('/api/panel/wrap-cli/') ||
+      pathname === '/api/panel/probe' ||
+      pathname === '/api/panel/health-probe' ||
+      pathname === '/api/panel/usage-probe'
+    ) {
+      tables = ['vms', 'accounts', 'account_runtime']
+      namespaces = ['panel', 'overview', 'filter-options']
+      clearNamesTable = 'vms'
+      const m = pathname.match(/^\/api\/panel\/vms\/([^/]+)/)
+      if (m) vmIdToClear = decodeURIComponent(m[1])
+    } else if (pathname === '/api/panel/proxies' || pathname.startsWith('/api/panel/proxies/')) {
+      tables = ['proxies', 'settings']
+      namespaces = ['panel']
+    } else if (pathname === '/api/panel/api-keys' || pathname.startsWith('/api/panel/api-keys/')) {
+      tables = ['api_keys', 'api_key_pool_bindings']
+      namespaces = ['panel', 'filter-options']
+      clearPoolAccess = true
+      clearNamesTable = 'api_keys'
+    } else if (pathname === '/api/panel/vm-pools' || pathname.startsWith('/api/panel/vm-pools/')) {
+      tables = ['vm_pools', 'scheduler_pools', 'scheduler_pool_members']
+      namespaces = ['panel']
+      clearPoolAccess = true
+    } else if (pathname === '/api/panel/api-endpoints' || pathname.startsWith('/api/panel/api-endpoints/')) {
+      tables = ['api_endpoints', 'api_endpoint_keys']
+      namespaces = ['panel']
+    } else if (
+      pathname === '/api/panel/users' ||
+      pathname.startsWith('/api/panel/users/') ||
+      pathname.startsWith('/api/panel/2fa') ||
+      pathname.startsWith('/api/panel/redeem') ||
+      pathname.startsWith('/api/panel/groups')
+    ) {
+      tables = ['users', 'groups']
+      namespaces = ['panel', 'stats', 'stats-filtered', 'filter-options']
+      clearUsers = true
+      clearGroups = true
+      clearNamesTable = 'users'
+    } else if (pathname === '/api/panel/pricing' || pathname.startsWith('/api/panel/pricing/')) {
+      tables = ['settings', 'usage_logs']
+      namespaces = ['panel', 'stats', 'stats-filtered', 'overview', 'logs-summary']
+      clearBilling = true
+    } else if (
+      pathname === '/api/panel/request-logs' ||
+      pathname.startsWith('/api/panel/request-logs/') ||
+      pathname.startsWith('/api/panel/usage-logs/')
+    ) {
+      tables = ['usage_logs', 'settings']
+      namespaces = ['panel', 'stats', 'stats-filtered', 'overview', 'logs-summary', 'active-sessions', 'filter-options']
+      clearBilling = true
+    } else if (/^\/api\/panel\/backups\/[^/]+\/restore$/.test(pathname)) {
+      tables = ['usage_logs', 'users', 'api_keys', 'settings', 'accounts', 'account_runtime', 'scheduler_pools']
+      namespaces = [
+        'panel',
+        'stats',
+        'stats-filtered',
+        'overview',
+        'logs-summary',
+        'active-sessions',
+        'filter-options',
+        'metrics',
+      ]
+      clearBilling = true
+      clearUsers = true
+      clearGroups = true
+      clearPoolAccess = true
+      clearNamesTable = '*'
+      riskBanKindToClear = 'all'
+    } else if (pathname.startsWith('/api/panel/refusal-session-blocks')) {
+      tables = ['refusal_session_blocks']
+      namespaces = ['panel']
+      riskBanKindToClear = 'session'
+    } else if (pathname.startsWith('/api/panel/refusal-device-blocks')) {
+      tables = ['refusal_device_blocks', 'refusal_session_blocks']
+      namespaces = ['panel']
+      riskBanKindToClear = 'all'
+    } else if (pathname.startsWith('/api/panel/refusal-guards')) {
+      tables = ['refusal_guards', 'settings']
+      namespaces = ['panel']
+      riskBanKindToClear = 'all'
+    } else if (
+      pathname === '/api/panel/routing' ||
+      pathname === '/admin/routing' ||
+      pathname.startsWith('/api/panel/settings') ||
+      pathname.startsWith('/api/panel/model-policy') ||
+      pathname.startsWith('/api/panel/distill') ||
+      pathname.startsWith('/api/panel/refusal-') ||
+      pathname.startsWith('/api/panel/jev-intercept') ||
+      pathname.startsWith('/api/panel/notify') ||
+      pathname === '/api/panel/onboarding'
+    ) {
+      tables = ['settings']
+      namespaces = ['panel']
+    }
+
+    notifyDbTablesMutated(tables)
+    if (clearBilling) requestLog?.repo?.invalidateBillingCache?.()
+    if (namespaces.length) cache.dashboard.invalidateNamespaces(namespaces).catch(() => {})
+    if (tables.includes('settings')) cache.entity.invalidateSettings().catch(() => {})
+    if (clearUsers) cache.entity.invalidateUsers().catch(() => {})
+    if (clearGroups) cache.entity.invalidateGroups().catch(() => {})
+    if (clearPoolAccess) cache.entity.invalidatePoolAccess().catch(() => {})
+    if (riskBanKindToClear === 'session') {
+      invalidateRiskBanCache({ kind: 'session' })
+    } else if (riskBanKindToClear === 'all') {
+      invalidateRiskBanCache()
+    }
+    if (vmIdToClear) {
+      cache.entity.invalidateVmOwner(vmIdToClear).catch(() => {})
+    } else if (tables.includes('vms')) {
+      cache.entity.invalidateVmOwners().catch(() => {})
+    }
+    if (clearNamesTable === '*') {
+      cache.entity.invalidateNames().catch(() => {})
+    } else if (clearNamesTable) {
+      cache.entity.invalidateNames(clearNamesTable).catch(() => {})
+    }
+  }
+
+  async function handlePanelInner(req, res, url) {
     const p = url.pathname
     if (!p.startsWith('/admin') && !p.startsWith('/api/panel')) return false
 
@@ -2090,6 +2424,21 @@ export function createPanelHandler(ctx) {
       return handleCragShop(req, res, url, route)
     }
 
+    if (isGeminiCragShopPath(p)) {
+      res.setHeader('Cache-Control', 'no-store')
+      const route = geminiCragShopRoute(req.method, p)
+      if (route === 'plans') {
+        requireAuth(req, res, { buyer: true, optionalBuyer: true })
+        if (res.headersSent) return true
+        return handleGeminiCragShop(req, res, url, route)
+      }
+      if (!requireAuth(req, res, { buyer: true })) return true
+      if (route && !authorizePanelRoute(req.method, p, panelIdentity(req).role).ok) {
+        return json(res, 403, { ok: false, error: { code: 'forbidden', message: 'Forbidden' } })
+      }
+      return handleGeminiCragShop(req, res, url, route)
+    }
+
     if (p.startsWith('/api/panel')) {
       const delegated = req[INTEGRATION_DELEGATED] === true
       if (delegated) {
@@ -2117,7 +2466,7 @@ export function createPanelHandler(ctx) {
       if (req.method === 'GET' && p === '/api/panel/me') {
         const me = mePayload(req)
         const version = runningVersion
-        const payload = { ...me, version }
+        const payload = { ...me, version, ...afoBackendModeStore.getView() }
         return json(res, 200, { ok: true, ...payload, data: payload })
       }
       // ========== Two-factor for the signed-in account ==========
@@ -2185,10 +2534,47 @@ export function createPanelHandler(ctx) {
           }).body,
         )
       }
-      if (isGeminiPanelPath(p)) return geminiPanel(req, res, p)
+      if (isGeminiPanelPath(p)) {
+        const out = await geminiPanel(req, res, p)
+        const isReadOnlyPreview = p === '/api/panel/gemini/tool-description-rules/preview'
+        if (!isReadOnlyPreview && req.method !== 'GET' && req.method !== 'HEAD' && (res.statusCode || 200) < 400) {
+          notifySchedulerConfigChanged(`gemini:${req.method}:${p}`)
+        }
+        return out
+      }
+      if (p === '/api/panel/pools' || p.startsWith('/api/panel/pools/') || p.startsWith('/api/panel/scheduler/')) {
+        const handled = await handleSchedulerPools(req, res, p, url)
+        if (handled !== false) return
+      }
       if (!delegated && p.startsWith('/api/panel/integration')) {
         const handled = await handleIntegrationAdminRoute(req, res, p, {
           tokenStore: integrationTokenStore,
+          json,
+          readBody,
+        })
+        if (handled !== false) return
+      }
+      if (
+        p === '/api/panel/afo/mode' ||
+        p === '/api/panel/suppliers' ||
+        /^\/api\/panel\/vms\/[^/]+\/(supplier|restart)$/.test(p)
+      ) {
+        const handled = await handleAfoPanelRoute(req, res, p, {
+          backendModeStore: afoBackendModeStore,
+          supplierTagStore,
+          cfg,
+          routingConfig: ctx.routingConfig,
+          proxyPool,
+          panelUsers,
+          fillTimezoneFromExit,
+          kernelWatchdog: ctx.kernelWatchdog,
+          listGeminiEnvs: async () => {
+            if (afoBackendModeStore.getConfig().gemini_mock) return geminiMockStore.list()
+            const hostCall = typeof ctx.callGeminiHost === 'function' ? ctx.callGeminiHost : callGeminiHost
+            const out = await hostCall('list').catch(() => null)
+            return Array.isArray(out?.environments) ? out.environments : []
+          },
+          panel,
           json,
           readBody,
         })
@@ -2269,6 +2655,14 @@ export function createPanelHandler(ctx) {
           return json(res, 400, {
             ok: false,
             error: { code: 'kernel_switch_unsupported', message: '当前槽位不支持切换 Claude 内核' },
+          })
+        if (isCragDebian13Kernel(vm.kernel) && body.dataplane !== 'crag')
+          return json(res, 400, {
+            ok: false,
+            error: {
+              code: 'crag_debian13_crag_only',
+              message: 'crag-debian13 槽位仅支持 CRAG 推理数据面，不能切换为 cli-node/wrap',
+            },
           })
         // readBody yielded: reserve only after checking the latest admission state.
         if (kernelSwitchJobs.get(id)?.status === 'running')
@@ -2360,14 +2754,16 @@ export function createPanelHandler(ctx) {
         return ctx.autoResetRoutes.handleGlobal(req, res, url)
       if (p.startsWith('/api/panel/gpt-iq/') && ctx.gptIqRoutes) return ctx.gptIqRoutes.handleGlobal(req, res, url)
       if (req.method === 'GET' && p === '/api/panel/database/metrics') {
+        const bypass = url.searchParams.get('refresh') === '1'
         const snapshot = await snapshotDatabaseMetricsAsync({
           db: getDb(),
           dbPath: getDbPath(),
           pgPool: getPgPool(),
           usageCache: getUsageCache(),
           cacheRuntime: getCacheRuntime(),
+          bypass,
         })
-        return json(res, 200, panel.ok(snapshot))
+        return sendCachedJson(req, res, 200, panel.ok(snapshot))
       }
       if (req.method === 'GET' && p === '/api/panel/version') {
         const refresh = ['1', 'true'].includes(String(url.searchParams.get('refresh') || '').toLowerCase())
@@ -2486,7 +2882,10 @@ export function createPanelHandler(ctx) {
       if (req.method === 'POST' && p === '/api/panel/vm-pools') {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
         try {
-          const pool = createVmPool(vmPoolsFor(apiKeyStore.db), body || {}, listVms(cfg.paths.project))
+          const allVms = listVms(cfg.paths.project)
+          const pool = createVmPool(vmPoolsFor(apiKeyStore.db), body || {}, allVms)
+          syncVmPoolToSchedulerPool(apiKeyStore.db, 'upsert', pool, allVms)
+          notifySchedulerConfigChanged('panel_vm_pool_create')
           return json(res, 201, panel.ok({ pool }))
         } catch (e) {
           return json(res, vmPoolHttpStatus(e.code), {
@@ -2499,8 +2898,11 @@ export function createPanelHandler(ctx) {
         const id = decodeURIComponent(p.split('/').pop())
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
         try {
-          const pool = updateVmPool(vmPoolsFor(apiKeyStore.db), id, body || {}, listVms(cfg.paths.project))
+          const allVms = listVms(cfg.paths.project)
+          const pool = updateVmPool(vmPoolsFor(apiKeyStore.db), id, body || {}, allVms)
           if (!pool) return json(res, 404, { ok: false, error: { message: '账号池不存在', code: 'vm_pool_not_found' } })
+          syncVmPoolToSchedulerPool(apiKeyStore.db, 'upsert', pool, allVms)
+          notifySchedulerConfigChanged('panel_vm_pool_update')
           return json(res, 200, panel.ok({ pool }))
         } catch (e) {
           return json(res, vmPoolHttpStatus(e.code), {
@@ -2522,21 +2924,68 @@ export function createPanelHandler(ctx) {
             },
           })
         }
+        syncVmPoolToSchedulerPool(apiKeyStore.db, 'delete', { id })
+        notifySchedulerConfigChanged('panel_vm_pool_delete')
         return json(res, 200, { ok: true, deleted: id })
       }
       if (req.method === 'GET' && p === '/api/panel/api-keys') {
-        const snap = apiKeyStore.snapshot()
         const ident = panelIdentity(req)
         const filterOwner = ident.role === 'admin' ? normalizeOwnerId(url.searchParams.get('owner_id')) : null
-        const mine = (snap.keys || []).filter(
-          (key) => panelOwnsKey(req, key) && (!filterOwner || normalizeOwnerId(key.owner_id) === filterOwner),
+        const bypass = url.searchParams.get('refresh') === '1'
+        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+          'panel',
+          {
+            ep: 'api-keys',
+            scope: cacheScopeOf(apiKeyStore?.db || resolvePanelDb()),
+            delegated: req[INTEGRATION_DELEGATED] === true,
+            apiKeyKind: req.apiKeyKind || null,
+            role: ident.role,
+            panelUserId: normalizeOwnerId(req.panelUserId),
+            filterOwner,
+          },
+          () => {
+            let mine
+            let rawById = null
+            if (typeof apiKeyStore?.repo?.list === 'function') {
+              const rawList = apiKeyStore.repo.list()
+              let vmPoolNames = null
+              const getVmPoolNames = () => {
+                if (vmPoolNames) return vmPoolNames
+                vmPoolNames = new Map()
+                try {
+                  for (const pool of new VmPoolsRepo(apiKeyStore.db).list()) vmPoolNames.set(pool.id, pool.name)
+                } catch {}
+                return vmPoolNames
+              }
+              rawById = new Map()
+              mine = []
+              for (const raw of rawList) {
+                const rec = typeof apiKeyStore._overlayDbRecord === 'function' ? apiKeyStore._overlayDbRecord(raw) : raw
+                if (!panelOwnsKey(req, rec)) continue
+                const view = publicKeyView(rec, { reveal: false })
+                if (filterOwner && normalizeOwnerId(view.owner_id) !== filterOwner) continue
+                view.inflight = apiKeyStore.inflight?.get?.(rec.id) || 0
+                if (view.vm_pool_id) view.vm_pool_name = getVmPoolNames().get(view.vm_pool_id) || null
+                rawById.set(rec.id, rec)
+                mine.push(view)
+              }
+            } else {
+              const snap = apiKeyStore.snapshot()
+              mine = (snap.keys || []).filter(
+                (key) => panelOwnsKey(req, key) && (!filterOwner || normalizeOwnerId(key.owner_id) === filterOwner),
+              )
+            }
+            const enrichedKeys = enrichApiKeyViewsWithPools(apiKeyStore.db, mine, rawById)
+            return {
+              ok: true,
+              total: enrichedKeys.length,
+              active: enrichedKeys.filter((k) => k.status === 'active').length,
+              keys: enrichedKeys,
+            }
+          },
+          { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
         )
-        return json(res, 200, {
-          ok: true,
-          total: mine.length,
-          active: mine.filter((k) => k.status === 'active').length,
-          keys: mine,
-        })
+        return sendCachedJson(req, res, 200, payload)
       }
       if (req.method === 'GET' && /^\/api\/panel\/api-keys\/[^/]+\/stats$/.test(p)) {
         const id = p.split('/')[4]
@@ -2544,7 +2993,12 @@ export function createPanelHandler(ctx) {
         const rec = apiKeyStore.getById(id)
         if (!rec) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
         const usage_stats = requestLog?.keyUsageStats?.({ apiKeyId: id, days: 30 }) || null
-        return json(res, 200, { ok: true, item: publicKeyView(rec, { reveal: false }), usage_stats })
+        const [item] = enrichApiKeyViewsWithPools(
+          apiKeyStore.db,
+          [publicKeyView(rec, { reveal: false })],
+          new Map([[rec.id, rec]]),
+        )
+        return json(res, 200, { ok: true, item, usage_stats })
       }
       if (req.method === 'POST' && p === '/api/panel/api-keys') {
         const body = await readBody(req, API_KEY_BODY_MAX).catch(() => ({}))
@@ -2555,7 +3009,12 @@ export function createPanelHandler(ctx) {
             error: { code: 'gemini_key_forbidden', message: '只有管理员可以生成 Gemini 密钥' },
           })
         }
-        if (ident.role !== 'admin' && body?.vm_pool_id != null && String(body.vm_pool_id).trim() !== '') {
+        const hasAdminPoolFields =
+          (body?.vm_pool_id != null && String(body.vm_pool_id).trim() !== '') ||
+          (body?.default_pool_id != null && String(body.default_pool_id).trim() !== '') ||
+          (Array.isArray(body?.allowed_pool_ids) && body.allowed_pool_ids.length > 0) ||
+          body?.pool_binding_mode === 'strict_pool'
+        if (ident.role !== 'admin' && hasAdminPoolFields) {
           return json(res, 403, {
             ok: false,
             error: { code: 'key_pool_forbidden', message: '只有管理员可以设置账号池' },
@@ -2575,6 +3034,15 @@ export function createPanelHandler(ctx) {
           })
         }
         try {
+          const schedPoolsRepo = new SchedulerPoolsRepo(apiKeyStore.db)
+          const hasUnifiedPoolFields =
+            Object.hasOwn(body || {}, 'pool_binding_mode') ||
+            Object.hasOwn(body || {}, 'default_pool_id') ||
+            Object.hasOwn(body || {}, 'allowed_pool_ids')
+          const poolBinding =
+            ident.role === 'admin' && hasUnifiedPoolFields
+              ? normalizeKeyPoolBindingInput(body || {}, { partial: false, poolsRepo: schedPoolsRepo })
+              : null
           const tierCfg =
             ident.role === 'admin'
               ? normalizeMultiTierKeyConfig({ ...body, user_id: input.user_id }, { partial: false })
@@ -2587,22 +3055,34 @@ export function createPanelHandler(ctx) {
                 }
           const isApi = isApiCategory(tierCfg.category)
           const allowsEndpoint = isMixedOrApiCategory(tierCfg.category)
+          const reqGroupType = normalizeGroupType(body?.group_type)
           const scopeInput = {
-            group_type: body?.group_type,
-            allowed_vms: body?.allowed_vms,
+            group_type:
+              poolBinding?.pool_binding_mode === 'strict_pool' && reqGroupType !== 'gemini' ? 'all' : body?.group_type,
+            allowed_vms: poolBinding?.pool_binding_mode === 'strict_pool' ? [] : body?.allowed_vms,
             category: tierCfg.category,
             permission_tier: tierCfg.permission_tier,
             owner_id: tierCfg.owner_id,
           }
-          if (ident.role === 'admin' && Object.prototype.hasOwnProperty.call(body || {}, 'vm_pool_id')) {
+          if (ident.role === 'admin' && poolBinding) {
+            scopeInput.vm_pool_id =
+              reqGroupType !== 'gemini' &&
+              poolBinding.default_pool_id &&
+              /^pool_[a-f0-9]{8}$/.test(poolBinding.default_pool_id)
+                ? poolBinding.default_pool_id
+                : null
+          } else if (ident.role === 'admin' && Object.prototype.hasOwnProperty.call(body || {}, 'vm_pool_id')) {
             scopeInput.vm_pool_id = body.vm_pool_id
           }
           const scope = normalizeKeyScope(scopeInput, { isApi })
           const pools = vmPoolsFor(apiKeyStore.db)
           const validEndpointId = validateKeyEndpoint(input.api_endpoint_id, allowsEndpoint)
           if (!isApi) {
-            if (scope.vm_pool_id) assertVmPoolExists(pools, scope.vm_pool_id)
-            else assertVmScope(keyScopeVms(req), scope)
+            if (scope.vm_pool_id && !schedPoolsRepo.get(scope.vm_pool_id)) {
+              assertVmPoolExists(pools, scope.vm_pool_id)
+            } else if (!scope.vm_pool_id && !poolBinding?.default_pool_id) {
+              assertVmScope(keyScopeVms(req), scope)
+            }
           }
           const enforceMultiTierOwnership =
             req[INTEGRATION_DELEGATED] === true ||
@@ -2631,7 +3111,11 @@ export function createPanelHandler(ctx) {
               vms: listVms(cfg.paths.project),
               endpoints: apiEndpointStore?.listRaw?.() || [],
               geminiOwnerMap: ctx.geminiOwnersRepo?.ownerMap?.() || null,
-              policy,
+              policy: {
+                ...policy,
+                default_pool_id: poolBinding?.default_pool_id ?? null,
+                allowed_pool_ids: poolBinding?.allowed_pool_ids ?? [],
+              },
               ownerScope: keyOwnerScope,
             })
           }
@@ -2669,9 +3153,25 @@ export function createPanelHandler(ctx) {
                 ? new Date(Date.now() + Number(body.expires_in_days) * 86400_000).toISOString()
                 : null),
           })
+          if (ident.role === 'admin' && poolBinding) {
+            schedPoolsRepo.setKeyBindings(rec.id, poolBinding.allowed_pool_ids, {
+              defaultPoolId: poolBinding.default_pool_id,
+              bindingMode: poolBinding.pool_binding_mode,
+            })
+            apiKeyStore.reload()
+          } else if (ident.role === 'admin' && scope.vm_pool_id && schedPoolsRepo.get(scope.vm_pool_id)) {
+            schedPoolsRepo.setKeyBindings(rec.id, [scope.vm_pool_id], {
+              defaultPoolId: scope.vm_pool_id,
+              bindingMode: 'legacy_scope',
+            })
+            apiKeyStore.reload()
+          }
+          const latestRec = apiKeyStore.getById(rec.id) || rec
+          const baseView = publicKeyView({ ...latestRec, _plain_key: rec._plain_key }, { reveal: true })
+          const [item] = enrichApiKeyViewsWithPools(apiKeyStore.db, [baseView], new Map([[latestRec.id, latestRec]]))
           return json(res, 201, {
             ok: true,
-            item: publicKeyView(rec, { reveal: true }),
+            item,
             note: 'plaintext stays recoverable via POST /api/panel/api-keys/:id/reveal',
           })
         } catch (e) {
@@ -2697,7 +3197,16 @@ export function createPanelHandler(ctx) {
             error: { code: 'gemini_key_forbidden', message: '只有管理员可以修改 Gemini 密钥' },
           })
         }
-        if (ident.role !== 'admin' && body?.vm_pool_id != null && String(body.vm_pool_id).trim() !== '') {
+        const hasAdminPoolPatch =
+          (body?.vm_pool_id != null && String(body.vm_pool_id).trim() !== '') ||
+          (body?.default_pool_id != null && String(body.default_pool_id).trim() !== '') ||
+          (Array.isArray(body?.allowed_pool_ids) && body.allowed_pool_ids.length > 0) ||
+          body?.pool_binding_mode === 'strict_pool' ||
+          (currentRec?.pool_binding_mode === 'strict_pool' &&
+            (Object.hasOwn(body || {}, 'pool_binding_mode') ||
+              Object.hasOwn(body || {}, 'default_pool_id') ||
+              Object.hasOwn(body || {}, 'allowed_pool_ids')))
+        if (ident.role !== 'admin' && hasAdminPoolPatch) {
           return json(res, 403, {
             ok: false,
             error: { code: 'key_pool_forbidden', message: '只有管理员可以设置账号池' },
@@ -2710,6 +3219,19 @@ export function createPanelHandler(ctx) {
           })
         }
         try {
+          const schedPoolsRepo = new SchedulerPoolsRepo(apiKeyStore.db)
+          const hasUnifiedPoolPatch =
+            Object.hasOwn(body || {}, 'pool_binding_mode') ||
+            Object.hasOwn(body || {}, 'default_pool_id') ||
+            Object.hasOwn(body || {}, 'allowed_pool_ids')
+          const poolBinding =
+            ident.role === 'admin' && hasUnifiedPoolPatch
+              ? normalizeKeyPoolBindingInput(body || {}, {
+                  current: currentRec,
+                  partial: true,
+                  poolsRepo: schedPoolsRepo,
+                })
+              : null
           const input = normalizePanelApiKeyInput(body || {}, req)
           const tierCfg =
             ident.role === 'admin'
@@ -2728,13 +3250,22 @@ export function createPanelHandler(ctx) {
               currentRec?.api_endpoint_id,
             )
           }
+          const reqGroupType = normalizeGroupType(body?.group_type ?? currentRec?.group_type)
           const scopeInput = {
-            group_type: body?.group_type,
-            allowed_vms: body?.allowed_vms,
+            group_type:
+              poolBinding?.pool_binding_mode === 'strict_pool' && reqGroupType !== 'gemini' ? 'all' : body?.group_type,
+            allowed_vms: poolBinding?.pool_binding_mode === 'strict_pool' ? [] : body?.allowed_vms,
             category: effectiveCategory || 'oauth',
             ...(tierCfg ? { permission_tier: tierCfg.permission_tier, owner_id: tierCfg.owner_id } : {}),
           }
-          if (ident.role === 'admin' && Object.prototype.hasOwnProperty.call(body || {}, 'vm_pool_id')) {
+          if (ident.role === 'admin' && poolBinding) {
+            scopeInput.vm_pool_id =
+              reqGroupType !== 'gemini' &&
+              poolBinding.default_pool_id &&
+              /^pool_[a-f0-9]{8}$/.test(poolBinding.default_pool_id)
+                ? poolBinding.default_pool_id
+                : null
+          } else if (ident.role === 'admin' && Object.prototype.hasOwnProperty.call(body || {}, 'vm_pool_id')) {
             scopeInput.vm_pool_id = body.vm_pool_id
           }
           const scope = normalizeKeyScope(scopeInput, { partial: true, current: currentRec, isApi })
@@ -2744,8 +3275,11 @@ export function createPanelHandler(ctx) {
             }
             const pools = vmPoolsFor(apiKeyStore.db)
             if (!isApi) {
-              if (scope.vm_pool_id) assertVmPoolExists(pools, scope.vm_pool_id)
-              else assertVmScope(keyScopeVms(req), scope)
+              if (scope.vm_pool_id && !schedPoolsRepo.get(scope.vm_pool_id)) {
+                assertVmPoolExists(pools, scope.vm_pool_id)
+              } else if (!scope.vm_pool_id && !poolBinding?.default_pool_id) {
+                assertVmScope(keyScopeVms(req), scope)
+              }
             }
             input.group_type = scope.group_type
             input.allowed_vms = scope.allowed_vms
@@ -2785,7 +3319,11 @@ export function createPanelHandler(ctx) {
                 vms: listVms(cfg.paths.project),
                 endpoints: apiEndpointStore?.listRaw?.() || [],
                 geminiOwnerMap: ctx.geminiOwnersRepo?.ownerMap?.() || null,
-                policy,
+                policy: {
+                  ...policy,
+                  default_pool_id: poolBinding?.default_pool_id ?? currentRec?.default_pool_id ?? null,
+                  allowed_pool_ids: poolBinding?.allowed_pool_ids ?? [],
+                },
                 ownerScope: keyOwnerScope,
               })
             }
@@ -2794,7 +3332,35 @@ export function createPanelHandler(ctx) {
           if (!rec) {
             return json(res, 404, { ok: false, error: { message: 'api key not found' } })
           }
-          return json(res, 200, { ok: true, item: publicKeyView(rec, { reveal: false }) })
+          if (ident.role === 'admin' && poolBinding) {
+            schedPoolsRepo.setKeyBindings(rec.id, poolBinding.allowed_pool_ids, {
+              defaultPoolId: poolBinding.default_pool_id,
+              bindingMode: poolBinding.pool_binding_mode,
+            })
+            apiKeyStore.reload()
+          } else if (ident.role === 'admin' && Object.hasOwn(body || {}, 'vm_pool_id')) {
+            const legacyId = scope?.vm_pool_id ?? null
+            if (legacyId && schedPoolsRepo.get(legacyId)) {
+              schedPoolsRepo.setKeyBindings(rec.id, [legacyId], {
+                defaultPoolId: legacyId,
+                bindingMode: currentRec?.pool_binding_mode || 'legacy_scope',
+              })
+              apiKeyStore.reload()
+            } else if (!legacyId) {
+              schedPoolsRepo.setKeyBindings(rec.id, [], {
+                defaultPoolId: null,
+                bindingMode: currentRec?.pool_binding_mode === 'strict_pool' ? 'strict_pool' : 'legacy_scope',
+              })
+              apiKeyStore.reload()
+            }
+          }
+          const latestRec = apiKeyStore.getById(rec.id) || rec
+          const [item] = enrichApiKeyViewsWithPools(
+            apiKeyStore.db,
+            [publicKeyView(latestRec, { reveal: false })],
+            new Map([[latestRec.id, latestRec]]),
+          )
+          return json(res, 200, { ok: true, item })
         } catch (e) {
           const status = Number.isInteger(e.status) ? e.status : vmPoolHttpStatus(e.code)
           return json(res, status, {
@@ -2842,6 +3408,9 @@ export function createPanelHandler(ctx) {
         if (denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId: id })) return true
         const ok = apiKeyStore.remove(id)
         if (!ok) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
+        try {
+          new SchedulerPoolsRepo(apiKeyStore.db).deleteBindingsForKey(id)
+        } catch {}
         return json(res, 200, { ok: true, deleted: id })
       }
 
@@ -3137,43 +3706,78 @@ export function createPanelHandler(ctx) {
       if (req.method === 'GET' && p === '/api/panel/request-logs/stats') {
         const u = new URL(req.url, 'http://x')
         const bucket = (u.searchParams.get('bucket') || 'day').toLowerCase() === 'hour' ? 'hour' : 'day'
-        const since = u.searchParams.get('since') || new Date(Date.now() - 7 * 86400_000).toISOString()
+        const rawSince = u.searchParams.get('since')
+        const since = rawSince || new Date(Date.now() - 7 * 86400_000).toISOString()
         const until = u.searchParams.get('until') || null
-        const tenant = panelIdentity(req).role === 'user'
+        const ident = panelIdentity(req)
+        const tenant = ident.role === 'user'
         const owner_user_id = tenant ? req.panelUserId : u.searchParams.get('user_id') || null
-        let totals
-        let buckets
-        let window
-        if (usagePoolEnabled()) {
-          try {
-            const jobs = [
-              usageRead({ kind: 'repo', method: 'aggregate', args: [{ since, until, bucket, owner_user_id }] }),
-              usageRead({ kind: 'repo', method: 'windowStats', args: [{ since, until, owner_user_id }] }),
-            ]
-            if (!tenant) jobs.unshift(usageRead({ kind: 'repo', method: 'totals' }))
-            const out = await Promise.all(jobs)
-            if (tenant) [buckets, window] = out
-            else [totals, buckets, window] = out
-          } catch (err) {
-            console.warn(`[sqlite-pool] repo.stats: ${err?.message || err}`)
+        const bypass = u.searchParams.get('refresh') === '1'
+        const snapCfg = requestLog.snapshot()
+        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+          'stats',
+          {
+            ep: 'request-logs-stats',
+            scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
+            role: ident.role,
+            tenant,
+            owner_user_id: owner_user_id == null ? null : String(owner_user_id),
+            bucket,
+            since: rawSince || 'default_7d',
+            until,
+            muted: snapCfg?.muted_error_classes || [],
+          },
+          async () => {
+            let totals
+            let buckets
+            let window
+            if (usagePoolEnabled()) {
+              try {
+                const jobs = [
+                  usageRead({ kind: 'repo', method: 'aggregate', args: [{ since, until, bucket, owner_user_id }] }),
+                  usageRead({ kind: 'repo', method: 'windowStats', args: [{ since, until, owner_user_id }] }),
+                ]
+                if (!tenant) jobs.unshift(usageRead({ kind: 'repo', method: 'totals' }))
+                const out = await Promise.all(jobs)
+                if (tenant) [buckets, window] = out
+                else [totals, buckets, window] = out
+              } catch (err) {
+                console.warn(`[sqlite-pool] repo.stats: ${err?.message || err}`)
+              }
+            }
+            if (buckets === undefined) {
+              totals = tenant ? null : requestLog.totals()
+              buckets = requestLog.aggregate({ since, until, bucket, owner_user_id })
+              window = requestLog.windowStats({ since, until, owner_user_id })
+            }
+            const curCfg = requestLog.snapshot()
+            return {
+              ok: true,
+              bucket,
+              since,
+              until,
+              totals: totals ?? null,
+              buckets,
+              window,
+              muted_error_classes: curCfg.muted_error_classes,
+              config: tenant ? null : curCfg,
+            }
+          },
+          { freshTtlMs: 15_000, ttlMs: 30_000, bypass },
+        )
+        let responsePayload = payload
+        if (!tenant && payload && typeof payload === 'object') {
+          const liveCfg = requestLog.snapshot()
+          responsePayload = {
+            ...payload,
+            config: {
+              ...(payload.config || liveCfg),
+              inflight_count: liveCfg.inflight_count,
+              pg_log_writer: liveCfg.pg_log_writer,
+            },
           }
         }
-        if (buckets === undefined) {
-          totals = tenant ? null : requestLog.totals()
-          buckets = requestLog.aggregate({ since, until, bucket, owner_user_id })
-          window = requestLog.windowStats({ since, until, owner_user_id })
-        }
-        return json(res, 200, {
-          ok: true,
-          bucket,
-          since,
-          until,
-          totals: totals ?? null,
-          buckets,
-          window,
-          muted_error_classes: requestLog.snapshot().muted_error_classes,
-          config: tenant ? null : requestLog.snapshot(),
-        })
+        return sendCachedJson(req, res, 200, responsePayload)
       }
       if (req.method === 'GET' && /^\/api\/panel\/request-logs\/[^/]+\/attempts$/.test(p)) {
         const requestId = p.split('/')[4]
@@ -3210,14 +3814,44 @@ export function createPanelHandler(ctx) {
       const tenantId = () => (panelIdentity(req).role === 'user' ? req.panelUserId : null)
       if (req.method === 'GET' && p === '/api/panel/usage-logs') {
         const u = new URL(req.url, 'http://x')
-        return json(res, 200, panel.ok(await readView('listBatch', usageLogFilters(req, u))))
+        const filters = usageLogFilters(req, u)
+        const view = usageLogsView()
+        const data =
+          typeof view.listBatchAsync === 'function'
+            ? await view.listBatchAsync(filters, { baseLoader: (f) => readView('listBatch', f) })
+            : await readView('listBatch', filters)
+        return json(res, 200, panel.ok(data))
       }
       if (req.method === 'GET' && p === '/api/panel/usage-logs/summary') {
         const u = new URL(req.url, 'http://x')
-        return json(res, 200, panel.ok(await readView('summary', usageLogFilters(req, u))))
+        const filters = usageLogFilters(req, u)
+        const ident = panelIdentity(req)
+        const bypass = u.searchParams.get('refresh') === '1'
+        const snap = await getCacheRuntime().dashboard.getOrLoadSnapshot(
+          'logs-summary',
+          {
+            scope: cacheScopeOf(isDbOpen() ? getDb() : null),
+            role: ident.role,
+            filters,
+            muted: requestLog?.mutedErrorClasses || [],
+          },
+          async () => panel.ok(await readView('summary', filters)),
+          { ttlMs: 15_000, bypass },
+        )
+        return sendCachedJson(req, res, 200, snap.value, { etag: snap.etag, cacheStatus: snap.cacheStatus })
       }
       if (req.method === 'GET' && p === '/api/panel/usage-logs/filter-options') {
-        return json(res, 200, panel.ok(await readView('filterOptions', { owner_user_id: tenantId() })))
+        const u = new URL(req.url, 'http://x')
+        const bypass = u.searchParams.get('refresh') === '1'
+        const view = usageLogsView()
+        const data =
+          typeof view.filterOptionsAsync === 'function'
+            ? await view.filterOptionsAsync(
+                { owner_user_id: tenantId(), bypass },
+                { baseLoader: (o) => readView('filterOptions', o) },
+              )
+            : await readView('filterOptions', { owner_user_id: tenantId() })
+        return json(res, 200, panel.ok(data))
       }
       if (req.method === 'GET' && p === '/api/panel/usage-logs/session-suggestions') {
         const u = new URL(req.url, 'http://x')
@@ -3229,19 +3863,30 @@ export function createPanelHandler(ctx) {
         const u = new URL(req.url, 'http://x')
         const minutes = u.searchParams.get('minutes')
         const limit = u.searchParams.get('limit')
-        return json(res, 200, panel.ok(await readView('activeSessions', { minutes, limit, owner_user_id: tenantId() })))
+        const bypass = u.searchParams.get('refresh') === '1'
+        const view = usageLogsView()
+        const data =
+          typeof view.activeSessionsAsync === 'function'
+            ? await view.activeSessionsAsync(
+                { minutes, limit, owner_user_id: tenantId(), bypass },
+                { baseLoader: (o) => readView('activeSessions', o) },
+              )
+            : await readView('activeSessions', { minutes, limit, owner_user_id: tenantId() })
+        return json(res, 200, panel.ok(data))
       }
       if (req.method === 'GET' && p === '/api/panel/usage-logs/overview') {
         const u = new URL(req.url, 'http://x')
         const tz = u.searchParams.get('tz') || 'UTC'
         const owner = tenantId()
         const bypass = u.searchParams.get('refresh') === '1'
-        const data = await getCacheRuntime().dashboard.getOrLoad(
-          'usage-overview',
-          { tz, owner },
-          () => readView('overview', { tz, owner_user_id: owner }),
-          { bypass },
-        )
+        const view = usageLogsView()
+        const data =
+          typeof view.overviewAsync === 'function'
+            ? await view.overviewAsync(
+                { tz, owner_user_id: owner, bypass },
+                { baseLoader: (o) => readView('overview', o) },
+              )
+            : await readView('overview', { tz, owner_user_id: owner })
         return json(res, 200, panel.ok(data))
       }
 
@@ -3251,16 +3896,35 @@ export function createPanelHandler(ctx) {
         const q = statsParams(req, u, 'dimension')
         if (q.error) return json(res, 400, { ok: false, error: { message: q.error } })
         const { range, dimension, tz, owner_user_id } = q
+        const ident = panelIdentity(req)
         const bypass = u.searchParams.get('refresh') === '1'
-        const data = await getCacheRuntime().dashboard.getOrLoad(
-          'statistics',
-          { range, dimension, tz, owner_user_id },
-          async () =>
+        const cacheKey = {
+          ep: 'statistics',
+          scope: cacheScopeOf(isDbOpen() ? getDb() : null),
+          role: ident.role,
+          range,
+          dimension,
+          tz,
+          owner_user_id: owner_user_id == null ? null : String(owner_user_id),
+        }
+        const load = async () =>
+          panel.ok(
             (await readUsage('stats', 'statistics', [{ range, dimension, tz, owner_user_id }])) ??
-            new StatisticsRepo(getDb()).statistics({ range, dimension, tz, owner_user_id }),
-          { bypass },
-        )
-        return json(res, 200, panel.ok(data))
+              new StatisticsRepo(getDb()).statistics({ range, dimension, tz, owner_user_id }),
+          )
+        if (owner_user_id) {
+          const snap = await getCacheRuntime().dashboard.getOrLoadSnapshot('stats-filtered', cacheKey, load, {
+            ttlMs: 30_000,
+            bypass,
+          })
+          return sendCachedJson(req, res, 200, snap.value, { etag: snap.etag, cacheStatus: snap.cacheStatus })
+        }
+        const payload = await getCacheRuntime().dashboard.getOrSetSWR('stats', cacheKey, load, {
+          freshTtlMs: 15_000,
+          ttlMs: 30_000,
+          bypass,
+        })
+        return sendCachedJson(req, res, 200, payload)
       }
       if (req.method === 'GET' && p === '/api/panel/statistics/leaderboard') {
         const u = new URL(req.url, 'http://x')
@@ -3268,16 +3932,37 @@ export function createPanelHandler(ctx) {
         if (q.error) return json(res, 400, { ok: false, error: { message: q.error } })
         const { range, dimension: scope, tz, owner_user_id } = q
         const limit = u.searchParams.get('limit')
+        const ident = panelIdentity(req)
         const bypass = u.searchParams.get('refresh') === '1'
-        const data = await getCacheRuntime().dashboard.getOrLoad(
-          'statistics-leaderboard',
-          { range, scope, limit, tz, owner_user_id },
-          async () =>
+        const cacheKey = {
+          ep: 'statistics-leaderboard',
+          scope: cacheScopeOf(isDbOpen() ? getDb() : null),
+          role: ident.role,
+          range,
+          lbScope: scope,
+          limit,
+          tz,
+          owner_user_id: owner_user_id == null ? null : String(owner_user_id),
+        }
+        const load = async () =>
+          panel.ok(
             (await readUsage('stats', 'leaderboard', [{ range, scope, limit, tz, owner_user_id }])) ??
-            new StatisticsRepo(getDb()).leaderboard({ range, scope, limit, tz, owner_user_id }),
-          { bypass },
-        )
-        return json(res, 200, panel.ok(data))
+              new StatisticsRepo(getDb()).leaderboard({ range, scope, limit, tz, owner_user_id }),
+          )
+        const customLimit = limit != null && limit !== '' && !['10', '20'].includes(String(limit))
+        if (owner_user_id || customLimit) {
+          const snap = await getCacheRuntime().dashboard.getOrLoadSnapshot('stats-filtered', cacheKey, load, {
+            ttlMs: 30_000,
+            bypass,
+          })
+          return sendCachedJson(req, res, 200, snap.value, { etag: snap.etag, cacheStatus: snap.cacheStatus })
+        }
+        const payload = await getCacheRuntime().dashboard.getOrSetSWR('stats', cacheKey, load, {
+          freshTtlMs: 15_000,
+          ttlMs: 30_000,
+          bypass,
+        })
+        return sendCachedJson(req, res, 200, payload)
       }
 
       if (req.method === 'GET' && p === '/api/panel/billing') {
@@ -3287,7 +3972,29 @@ export function createPanelHandler(ctx) {
         const groupBy = u.searchParams.get('group_by') === 'key' ? 'key' : 'vm'
         const since = u.searchParams.get('from') || u.searchParams.get('since') || null
         const until = u.searchParams.get('until') || null
-        return json(res, 200, panel.ok(requestLog.ownerBilling({ ownerUserId, since, until, groupBy })))
+        const bypass = u.searchParams.get('refresh') === '1'
+        let data
+        if (typeof requestLog?.ownerBillingAsync === 'function') {
+          data = await requestLog.ownerBillingAsync({ ownerUserId, since, until, groupBy, bypass })
+        } else if (typeof requestLog?.repo?.ownerBillingAsync === 'function') {
+          data = await requestLog.repo.ownerBillingAsync({ ownerUserId, since, until, groupBy, bypass })
+        } else {
+          data = await getCacheRuntime().dashboard.getOrSetSWR(
+            'stats',
+            {
+              ep: 'billing',
+              scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
+              role: ident.role,
+              ownerUserId: ownerUserId == null ? null : String(ownerUserId),
+              groupBy,
+              since,
+              until,
+            },
+            () => requestLog.ownerBilling({ ownerUserId, since, until, groupBy }),
+            { freshTtlMs: 15_000, ttlMs: 60_000, bypass },
+          )
+        }
+        return sendCachedJson(req, res, 200, panel.ok(data))
       }
 
       // ---- Backups (local auto/manual, download, restore) ----
@@ -3386,46 +4093,89 @@ export function createPanelHandler(ctx) {
 
       // GET /api/panel/dashboard
       if (req.method === 'GET' && p === '/api/panel/dashboard') {
-        return json(
-          res,
-          200,
-          await panel.buildDashboard({
-            cfg,
-            accountQuota,
-            stickyRouter,
-            routingConfig: ctx.routingConfig,
-            stats,
-            requestLog,
-            poolScheduler: ctx.poolScheduler,
-            proxyPool,
-            clusterNodes: clusterNodesOf(ctx),
-          }),
+        const ident = panelIdentity(req)
+        const bypass = url.searchParams.get('refresh') === '1'
+        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+          'panel',
+          {
+            ep: 'dashboard',
+            scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
+            project: cfg?.paths?.project || null,
+            role: ident.role,
+          },
+          () =>
+            panel.buildDashboard({
+              cfg,
+              accountQuota,
+              stickyRouter,
+              routingConfig: ctx.routingConfig,
+              stats,
+              requestLog,
+              poolScheduler: ctx.poolScheduler,
+              proxyPool,
+              clusterNodes: clusterNodesOf(ctx),
+              supplierTagStore,
+              bypass,
+            }),
+          { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
         )
+        return sendCachedJson(req, res, 200, payload)
       }
       if (req.method === 'GET' && p === '/api/panel/vms') {
         const ident = panelIdentity(req)
+        const ownerUserId = ident.role === 'user' ? req.panelUserId : null
         const filterOwner = ident.role === 'admin' ? normalizeOwnerId(url.searchParams.get('owner_user_id')) : null
-        const built = await panel.buildVmList({
-          cfg,
-          accountQuota,
-          routingConfig: ctx.routingConfig,
-          poolScheduler: ctx.poolScheduler,
-          proxyPool,
-          requestLog,
-          role: ident.role,
-          ownerUserId: ident.role === 'user' ? req.panelUserId : null,
-          clusterNodes: clusterNodesOf(ctx),
-          gptIq: ctx.gptIq,
-        })
-        if (filterOwner && built?.data) {
-          if (Array.isArray(built.data.items)) {
-            built.data.items = built.data.items.filter((v) => vmOwnerId(v) === filterOwner)
-          }
-          if (Array.isArray(built.data.vms)) {
-            built.data.vms = built.data.vms.filter((v) => vmOwnerId(v) === filterOwner)
-          }
-        }
-        return json(res, 200, built)
+        const filterSupplier =
+          ident.role === 'admin' ? String(url.searchParams.get('supplier_id') || '').trim() || null : null
+        const bypass = url.searchParams.get('refresh') === '1'
+        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+          'panel',
+          {
+            ep: 'vms',
+            scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
+            project: cfg?.paths?.project || null,
+            role: ident.role,
+            ownerUserId: normalizeOwnerId(ownerUserId),
+            filterOwner,
+            filterSupplier,
+          },
+          async () => {
+            const built = await panel.buildVmList({
+              cfg,
+              accountQuota,
+              routingConfig: ctx.routingConfig,
+              poolScheduler: ctx.poolScheduler,
+              proxyPool,
+              requestLog,
+              role: ident.role,
+              ownerUserId,
+              clusterNodes: clusterNodesOf(ctx),
+              supplierTagStore,
+              bypass,
+              gptIq: ctx.gptIq,
+            })
+            if ((filterOwner || filterSupplier) && built?.data) {
+              const matches = (v) => {
+                if (filterOwner && vmOwnerId(v) !== filterOwner) return false
+                if (filterSupplier && (v.supplier_id || v.supplier?.supplier_id || null) !== filterSupplier) {
+                  return false
+                }
+                return true
+              }
+              return {
+                ...built,
+                data: {
+                  ...built.data,
+                  ...(Array.isArray(built.data.items) ? { items: built.data.items.filter(matches) } : {}),
+                  ...(Array.isArray(built.data.vms) ? { vms: built.data.vms.filter(matches) } : {}),
+                },
+              }
+            }
+            return built
+          },
+          { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
+        )
+        return sendCachedJson(req, res, 200, payload)
       }
       // GET /api/panel/pool/stream — live seat / queue snapshots (SSE over fetch).
       if (req.method === 'GET' && p === '/api/panel/pool/stream') {
@@ -3464,6 +4214,8 @@ export function createPanelHandler(ctx) {
             vm: normalizeVmConfig(ctx.routingConfig?.vm),
             kvm,
             crag_supported: process.platform === 'linux' && cragTargetArch(cfg.paths.project) === 'amd64',
+            crag_debian13_kvm_ready: Boolean(kvm?.ok && hasCragDebian13ErofsAssets(cfg.paths.project)),
+            ...afoBackendModeStore.getView(),
           }),
         )
       }
@@ -3480,6 +4232,50 @@ export function createPanelHandler(ctx) {
           routing: ctx.routingConfig,
           telemetryLifecycle: { watchdog: ctx.kernelWatchdog, poolScheduler: ctx.poolScheduler },
         })
+        return json(res, 200, panel.ok(report))
+      }
+      if (req.method === 'POST' && p === '/api/panel/fleet/reconcile') {
+        const body = await readBody(req, 32 * 1024).catch(() => ({}))
+        if (
+          !body ||
+          typeof body !== 'object' ||
+          Array.isArray(body) ||
+          (body.dry_run !== undefined && typeof body.dry_run !== 'boolean') ||
+          (body.pull_crag !== undefined && typeof body.pull_crag !== 'boolean') ||
+          (body.recreate_outdated_images !== undefined && typeof body.recreate_outdated_images !== 'boolean') ||
+          (body.crag_tag !== undefined && body.crag_tag !== null && typeof body.crag_tag !== 'string')
+        ) {
+          return json(res, 400, {
+            ok: false,
+            error: { code: 'reconcile_invalid_request', message: 'reconcile 请求参数格式无效' },
+          })
+        }
+        const identity = panelIdentity(req)
+        const mayBindSubscription =
+          req.apiKeyKind === 'master' ||
+          (!req.apiKeyKind && identity.role === 'admin' && !!identity.user && sameOriginPost(req, cfg.base_url))
+        const report = await reconcileFleet(cfg.paths.project, {
+          dryRun: body.dry_run === true,
+          components: body.components,
+          ids: body.ids ?? null,
+          cragTag: body.crag_tag || '',
+          pullCrag: body.pull_crag === true,
+          recreateOutdatedImages: body.recreate_outdated_images === true,
+          concurrency: body.concurrency,
+          routing: ctx.routingConfig,
+          watchdog: ctx.kernelWatchdog,
+          poolScheduler: ctx.poolScheduler,
+          ops: ctx.kernelInstallOps,
+          cragSubscription: mayBindSubscription ? ctx.cragSubscription : undefined,
+          releaseStoppedBinding: ctx.cragSubscription?.releaseStoppedBinding?.bind(ctx.cragSubscription),
+          fetchImpl: ctx.fetchImpl,
+        })
+        if (report.status && !report.ok && report.code) {
+          return json(res, report.status, {
+            ok: false,
+            error: { code: report.code, message: report.error || '调和执行失败' },
+          })
+        }
         return json(res, 200, panel.ok(report))
       }
       if (req.method === 'GET' && p === '/api/panel/kernels') {
@@ -3665,11 +4461,18 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'POST' && p === '/api/panel/kernels/install/cancel') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
+        const batch = body?.batch === true
+        if (body?.all === true) {
+          const cancelled = cancelAllKernelInstalls({
+            allow: (vmId) => !userMissesVmId(req, cfg.paths.project, vmId),
+          })
+          return json(res, 200, panel.ok({ ok: true, cancelled }))
+        }
         const id = typeof body?.id === 'string' ? body.id : ''
         if (!id) return json(res, 400, { ok: false, error: { code: 'vm_id_required', message: '请选择虚拟机' } })
         if (userMissesVmId(req, cfg.paths.project, id))
           return json(res, 403, { ok: false, error: { code: 'forbidden', message: '无权管理所选虚拟机' } })
-        const result = cancelKernelInstall(id)
+        const result = cancelKernelInstall(id, { batch })
         if (!result.ok) return json(res, 404, { ok: false, error: { code: result.code, message: result.error } })
         return json(res, 200, panel.ok(result))
       }
@@ -4216,9 +5019,10 @@ export function createPanelHandler(ctx) {
         const vm = getVm(cfg.paths.project, id)
         if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
         const body = await readBody(req, 8192).catch(() => ({}))
+        const rawOwner = Object.hasOwn(body || {}, 'user_id') ? body.user_id : body?.owner_user_id
         const nextOwner =
-          body.user_id === null || body.user_id === '' ? null : normalizeOwnerId(body.user_id || body.owner_user_id)
-        if (nextOwner && !panelUsers.getById(nextOwner)) {
+          rawOwner === null || rawOwner === '' || rawOwner === undefined ? null : normalizeOwnerId(rawOwner)
+        if (nextOwner && !afoBackendModeStore.getConfig().allow_external_owner_ids && !panelUsers.getById(nextOwner)) {
           return json(res, 404, { ok: false, error: { message: 'user not found' } })
         }
         const currentOrigin = vm.origin || VM_ORIGIN.platform
@@ -4230,7 +5034,11 @@ export function createPanelHandler(ctx) {
         }
         const origin = assignOriginForOwner(nextOwner, { previousOrigin: currentOrigin, actorRole: 'admin' })
         const saved = persistVmOwner(cfg.paths.project, id, { ownerUserId: nextOwner, origin })
-        return json(res, 200, panel.ok({ vm: summarizeVm(saved, cfg.paths.project, ctx.routingConfig) }))
+        const vmView = attachSupplierFields(
+          summarizeVm(saved, cfg.paths.project, ctx.routingConfig),
+          supplierTagStore.get('vm', id),
+        )
+        return json(res, 200, panel.ok({ vm: vmView }))
       }
 
       if (['GET', 'POST'].includes(req.method) && /^\/api\/panel\/vms\/[^/]+\/crag-license$/.test(p)) {
@@ -4320,6 +5128,7 @@ export function createPanelHandler(ctx) {
       if (req.method === 'GET' && /^\/api\/panel\/vms\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
         const ident = panelIdentity(req)
+        const bypass = url.searchParams.get('refresh') === '1'
         const result = await panel.buildVmDetail({
           cfg,
           accountQuota,
@@ -4330,7 +5139,9 @@ export function createPanelHandler(ctx) {
           proxyPool,
           kernelHealth: panelKernelHealth,
           clusterNodes: clusterNodesOf(ctx),
+          supplierTagStore,
           role: ident.role,
+          bypass,
           gptIq: ctx.gptIq,
         })
         if (result.status) return json(res, result.status, result.body)
@@ -4355,6 +5166,7 @@ export function createPanelHandler(ctx) {
                 error: { code: renamed.code || 'vm_rename_failed', message: renamed.message || '改编号失败' },
               })
             }
+            supplierTagStore.rename('vm', id, renamed.id)
             const detail = await panel.buildVmDetail({
               cfg,
               accountQuota,
@@ -4365,6 +5177,7 @@ export function createPanelHandler(ctx) {
               proxyPool,
               kernelHealth: panelKernelHealth,
               clusterNodes: clusterNodesOf(ctx),
+              supplierTagStore,
               role: panelIdentity(req).role,
             })
             return json(res, 200, detail)
@@ -4382,17 +5195,22 @@ export function createPanelHandler(ctx) {
             Object.prototype.hasOwnProperty.call(body || {}, 'maxConcurrency')
           const hasRpm =
             Object.prototype.hasOwnProperty.call(body || {}, 'max_rpm') ||
-            Object.prototype.hasOwnProperty.call(body || {}, 'maxRpm')
+            Object.prototype.hasOwnProperty.call(body || {}, 'maxRpm') ||
+            Object.prototype.hasOwnProperty.call(body || {}, 'rpm_limit')
           const next = Object.prototype.hasOwnProperty.call(body || {}, 'max_concurrency')
             ? body.max_concurrency
             : body.maxConcurrency
-          const nextRpm = Object.prototype.hasOwnProperty.call(body || {}, 'max_rpm') ? body.max_rpm : body.maxRpm
+          const nextRpm = Object.prototype.hasOwnProperty.call(body || {}, 'max_rpm')
+            ? body.max_rpm
+            : Object.prototype.hasOwnProperty.call(body || {}, 'maxRpm')
+              ? body.maxRpm
+              : body.rpm_limit
           const hasMaxSessions = body && Object.prototype.hasOwnProperty.call(body, 'max_sessions')
           const hasMaxPrimarySessions = body && Object.prototype.hasOwnProperty.call(body, 'max_primary_sessions')
           const hasMaxSubagents = body && Object.prototype.hasOwnProperty.call(body, 'max_subagents_per_session')
           // Explicit null = drop the slot's pin and follow its tier / global default again.
           const inheritConc = body?.max_concurrency === null
-          const inheritRpm = body?.max_rpm === null
+          const inheritRpm = body?.max_rpm === null || body?.rpm_limit === null
           const hasSessionSlots = body && Object.prototype.hasOwnProperty.call(body, 'session_slots')
           const hasQuotaOverride = body && Object.prototype.hasOwnProperty.call(body, 'quota_override')
           const hasModels = body && Object.prototype.hasOwnProperty.call(body, 'allowed_models')
@@ -4418,6 +5236,21 @@ export function createPanelHandler(ctx) {
               Object.prototype.hasOwnProperty.call(body, 'persona_preset') ||
               Object.prototype.hasOwnProperty.call(body, 'dataplane') ||
               Object.prototype.hasOwnProperty.call(body, 'crag_kernel_version'))
+          const afoCfg = afoBackendModeStore.getConfig()
+          const afoPatch = validateAfoVmPatchFields({
+            body,
+            currentVm,
+            role: panelIdentity(req).role,
+            afoCfg,
+            panelUsers,
+            proxyPool,
+          })
+          if (!afoPatch.ok) {
+            return json(res, afoPatch.status || 400, {
+              ok: false,
+              error: { code: afoPatch.code || 'invalid_request', message: afoPatch.message },
+            })
+          }
           if (
             !hasConcurrency &&
             !hasRpm &&
@@ -4437,7 +5270,8 @@ export function createPanelHandler(ctx) {
             !hasWeight &&
             !hasName &&
             !hasMemory &&
-            !followProxyTz
+            !followProxyTz &&
+            !afoPatch.any
           ) {
             return json(res, 400, {
               ok: false,
@@ -4638,6 +5472,18 @@ export function createPanelHandler(ctx) {
           if (hasAuthScheme) {
             const vm = persistSlotAuthScheme(cfg.paths.project, id, body.auth_scheme || body.authScheme)
             if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+            try {
+              const host = slotHost(vm)
+              await (host.syncCredentials || host.onImport)?.(vm, path.join(cfg.paths.project, 'vms', id))
+            } catch (error) {
+              return json(res, 502, {
+                ok: false,
+                error: {
+                  code: 'credential_sync_failed',
+                  message: String(error?.message || 'failed to sync auth_scheme to slot'),
+                },
+              })
+            }
           }
           let slotPolicyResult = null
           if (hasSlotPolicy) {
@@ -4655,7 +5501,8 @@ export function createPanelHandler(ctx) {
                   ? 404
                   : slotPolicyResult.code?.startsWith('license_')
                     ? 403
-                    : slotPolicyResult.code === 'gpt_engine_forbidden'
+                    : slotPolicyResult.code === 'gpt_engine_forbidden' ||
+                        slotPolicyResult.code === 'crag_debian13_crag_only'
                       ? 400
                       : 503
               return json(res, status, {
@@ -4676,17 +5523,30 @@ export function createPanelHandler(ctx) {
             if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
           }
           if (hasTimezone) {
+            const prevZone = currentVm.timezone || ''
             const vm = persistVmTimezone(cfg.paths.project, id, timezoneSync.timezone, { source: 'manual' })
             if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
             const kernel = projectSlotKernelConfig(vm)
             timezoneSync.applied = true
             timezoneSync.kernel_hot = kernel?.changed === true
+            const freshVm = getVm(cfg.paths.project, id)
+            if (freshVm?.status === 'running') {
+              if (freshVm.runtime?.type === 'kvm') {
+                await pushLiveSlotTimezoneSync(cfg.paths.project, freshVm).catch(() => null)
+              } else if (prevZone !== timezoneSync.timezone) {
+                timezoneSync.restart_recommended_for_tz = true
+              }
+            }
           } else if (followProxyTz) {
             const synced = await syncVmTimezoneFromProxy(cfg.paths.project, proxyPool, id, { force: true })
             timezoneSync = { applied: synced.applied, timezone: synced.timezone, source: 'proxy_geo' }
             if (synced.applied) {
               const kernel = projectSlotKernelConfig({ id })
               timezoneSync.kernel_hot = kernel?.changed === true
+              const freshVm = getVm(cfg.paths.project, id)
+              if (freshVm?.status === 'running' && freshVm.runtime?.type !== 'kvm') {
+                timezoneSync.restart_recommended_for_tz = true
+              }
             }
           }
           if (nextName != null && nextName !== String(currentVm.name || '')) {
@@ -4744,6 +5604,27 @@ export function createPanelHandler(ctx) {
               container_memory: raised.container_memory,
             }
           }
+          if (afoPatch.any) {
+            const afoApplied = await applyAfoVmPatchFields({
+              id,
+              projectRoot: cfg.paths.project,
+              currentVm: getVm(cfg.paths.project, id) || currentVm,
+              validated: afoPatch,
+              body,
+              afoCfg,
+              proxyPool,
+              supplierTagStore,
+              setScheduleOff,
+              bindVmProxy,
+              syncVmTimezoneFromProxy,
+            })
+            if (!afoApplied.ok) {
+              return json(res, afoApplied.status || 400, {
+                ok: false,
+                error: { code: afoApplied.code || 'invalid_request', message: afoApplied.message },
+              })
+            }
+          }
           const detail = await panel.buildVmDetail({
             cfg,
             accountQuota,
@@ -4754,6 +5635,7 @@ export function createPanelHandler(ctx) {
             proxyPool,
             kernelHealth: panelKernelHealth,
             clusterNodes: clusterNodesOf(ctx),
+            supplierTagStore,
             role: panelIdentity(req).role,
           })
           if (slotPolicyResult && detail?.data) {
@@ -4802,6 +5684,65 @@ export function createPanelHandler(ctx) {
         })
         return json(res, result.status, result.body)
       }
+      // POST /api/panel/vms/:id/warmup — start (or restart) the ramp manually.
+      // body { target_rpm? } optional; codex slots are out of scope.
+      if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/warmup$/.test(p)) {
+        if (!requireAuth(req, res)) return
+        const id = p.split('/')[4]
+        const body = await readBody(req).catch(() => ({}))
+        if (isCodexVm(getVm(cfg.paths.project, id) || { id }))
+          return json(res, 400, { ok: false, error: { message: 'warmup 仅支持 Claude 槽位' } })
+        const cfg2 = normalizeWarmupConfig(ctx.routingConfig?.warmup)
+        const targetRpm = body?.target_rpm != null ? Number(body.target_rpm) : undefined
+        const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
+        const result = await withVmLock(vmPath, async () => {
+          const vm = getVm(cfg.paths.project, id)
+          if (!vm) return { status: 404, body: { ok: false, error: { message: 'vm not found' } } }
+          let base = 0
+          try {
+            base = successCountSince(getDb(), id, vm.policy?.warmup?.started_at || null) || 0
+          } catch {}
+          const segment = startWarmup(vm, {
+            targetRpm: Number.isFinite(targetRpm) ? targetRpm : cfg2.target_rpm,
+            baseSuccessRequests: vm.policy?.warmup ? 0 : base,
+            config: cfg2,
+          })
+          atomicWriteJson(vmPath, vm, { mode: 0o600 })
+          accountQuota.setMaxRpmForVm(id, segment.target_rpm, { override: true })
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              warmup: warmupSummary(vm.policy, {
+                schedulable: vm.schedulable !== false,
+                fatalWindowHours: cfg2.fatal_window_hours,
+              }),
+            },
+          }
+        })
+        return json(res, result.status, result.body)
+      }
+
+      // POST /api/panel/vms/:id/warmup/graduate — drop the ramp now (operator override).
+      if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/warmup\/graduate$/.test(p)) {
+        if (!requireAuth(req, res)) return
+        const id = p.split('/')[4]
+        const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
+        const result = await withVmLock(vmPath, async () => {
+          const vm = getVm(cfg.paths.project, id)
+          if (!vm) return { status: 404, body: { ok: false, error: { message: 'vm not found' } } }
+          if (!warmupOf(vm)) return { status: 409, body: { ok: false, error: { message: '该槽位不在预热中' } } }
+          const record = graduateWarmup(vm)
+          atomicWriteJson(vmPath, vm, { mode: 0o600 })
+          // Same path as the automatic graduation: restore tier/default RPM
+          // (never write 0/unlimited) and sync the scheduler runtime.
+          inheritVmScheduling(id, { rpm: true })
+          notifySchedulerConfigChanged('warmup_graduate')
+          return { status: 200, body: { ok: true, graduated: record } }
+        })
+        return json(res, result.status, result.body)
+      }
+
       // POST /api/panel/vms/:id/probe
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/probe$/.test(p)) {
         const id = p.split('/')[4]
@@ -4918,9 +5859,10 @@ export function createPanelHandler(ctx) {
           max_tokens: body.max_tokens,
           reasoning_effort: body.reasoning_effort || body.effort,
           timeoutMs: body.timeout_ms || body.timeoutMs,
-          baseUrl: `http://127.0.0.1:${cfg.port}`,
+          baseUrl: resolveSelfLoopbackBaseUrl(cfg),
           apiKey: cfg.api_key,
           accountQuota,
+          nodePenalty: ctx.poolScheduler?.nodePenalties?.()?.get(id) || null,
         })
         return json(res, 200, panel.ok(result))
       }
@@ -5172,6 +6114,9 @@ export function createPanelHandler(ctx) {
           } catch {}
           fs.unlinkSync(vmPath)
           invalidateVmSlotReadCache(cfg.paths.project, id)
+          try {
+            supplierTagStore.remove('vm', id)
+          } catch {}
           try {
             vmTestSchedule.remove(id)
           } catch {}
@@ -5573,6 +6518,18 @@ export function createPanelHandler(ctx) {
           vm.seed_policy = next
           vm.updated_at = new Date().toISOString()
           atomicWriteJson(vmPath, vm, { mode: 0o600 })
+          if (fs.existsSync(fingerprintDir(cfg.paths.project, id))) {
+            try {
+              const tzSync = syncSlotIdentityTimezoneAndPreset(cfg.paths.project, vm, {
+                timezone: vm.timezone,
+                locale: vm.locale,
+                telemetryEnabled: isTelemetryEnabled(next),
+              })
+              if (tzSync?.ok && vm.status === 'running' && vm.runtime?.type === 'kvm') {
+                await pushLiveSlotTimezoneSync(cfg.paths.project, vm, tzSync).catch(() => null)
+              }
+            } catch {}
+          }
           let service
           if (unsupported) {
             service = await withVmLock(`seed-publication:${vmPath}`, async () => {
@@ -5883,19 +6840,46 @@ export function createPanelHandler(ctx) {
             })
           }
         }
-        const startNow = body.start !== false && body.status !== 'stopped'
-        const wantKernel = body.kernel && OS_CATALOG[body.kernel] ? body.kernel : kernelForIndex(idx)
-        let nodeId = body.node_id ? String(body.node_id) : null
+        const afoCfg = afoBackendModeStore.getConfig()
+        if (ident.role === 'admin') {
+          try {
+            parseSupplierTagInput(body, {
+              fallbackOwnerId: normalizeOwnerId(body.owner_user_id),
+              defaultSource: afoCfg.enabled ? 'afo' : 'manual',
+            })
+          } catch (err) {
+            return json(res, err?.status || 400, {
+              ok: false,
+              error: { code: err?.code || 'invalid_supplier_tag', message: String(err?.message || err) },
+            })
+          }
+        }
+        const startNow = body.start !== false && body.auto_start !== false && body.status !== 'stopped'
         const kindProbe = {}
         stampVmKind(kindProbe, body)
         const codexCreate = isCodexVm(kindProbe)
+        const explicitKernel = normalizeOsKernel(body.kernel)
+        const wantKernel =
+          explicitKernel ||
+          (!codexCreate && afoCfg.enabled && afoCfg.default_anthropic_kernel
+            ? afoCfg.default_anthropic_kernel
+            : kernelForIndex(idx))
+        const cragDebian13Create = isCragDebian13Kernel(wantKernel)
+        let nodeId = body.node_id ? String(body.node_id) : null
+        if (codexCreate && cragDebian13Create) {
+          return json(res, 400, {
+            ok: false,
+            error: { code: 'invalid_create_dataplane', message: 'crag-debian13 仅支持 Anthropic CRAG 槽位' },
+          })
+        }
         if (Object.hasOwn(body, 'dataplane') && (codexCreate || !['wrap', 'crag'].includes(body.dataplane))) {
           return json(res, 400, {
             ok: false,
             error: { code: 'invalid_create_dataplane', message: '仅 Anthropic 支持选择 cli-node 或 CRAG 推理内核' },
           })
         }
-        const selectedCrag = body.dataplane === 'crag'
+        const effectiveDataplane = !codexCreate ? (cragDebian13Create ? 'crag' : (body.dataplane ?? 'wrap')) : undefined
+        const selectedCrag = !codexCreate && effectiveDataplane === 'crag'
         const unsupportedCrag = () =>
           json(res, 409, {
             ok: false,
@@ -5905,7 +6889,18 @@ export function createPanelHandler(ctx) {
         const requestedRuntime = body.runtime_type
         let runtime
         if (requestedRuntime == null || requestedRuntime === '') {
-          runtime = vmDefaults.default_runtime
+          if (!codexCreate && afoCfg.enabled) {
+            const probe = typeof ctx.probeLocalKvm === 'function' ? ctx.probeLocalKvm : probeLocalKvm
+            runtime = await resolveDefaultAnthropicRuntime({
+              projectRoot: cfg.paths.project,
+              routing: ctx.routingConfig,
+              nodeId,
+              configuredRuntime: afoCfg.default_anthropic_runtime,
+              probeKvm: probe,
+            })
+          } else {
+            runtime = vmDefaults.default_runtime
+          }
         } else {
           const kind = String(requestedRuntime).trim().toLowerCase()
           if (kind !== 'docker' && kind !== 'kvm') {
@@ -6034,7 +7029,7 @@ export function createPanelHandler(ctx) {
         }
         if (pickedProxyId) {
           const row = proxyPool.snapshot().proxies.find((proxy) => proxy.id === pickedProxyId)
-          const owner = ident.role === 'user' ? normalizeOwnerId(req.panelUserId) : null
+          const owner = ident.role === 'user' ? normalizeOwnerId(req.panelUserId) : normalizeOwnerId(body.owner_user_id)
           if (!row || !canBindProxyToVm(row, { owner_user_id: owner }, { role: ident.role })) {
             return json(res, 404, {
               ok: false,
@@ -6156,7 +7151,7 @@ export function createPanelHandler(ctx) {
         }
         if (nodeId) vm.node_id = nodeId
         stampVmKind(vm, body)
-        if (!codexCreate) vm.dataplane = body.dataplane ?? 'wrap'
+        if (!codexCreate) vm.dataplane = effectiveDataplane
         if (selectedCrag) {
           vm.crag_kernel_version = 'v2'
           // Do not publish a running record before the selected CRAG has passed licensing.
@@ -6167,14 +7162,20 @@ export function createPanelHandler(ctx) {
           Object.prototype.hasOwnProperty.call(body, 'max_concurrency') ||
           Object.prototype.hasOwnProperty.call(body, 'maxConcurrency')
         const explicitRpm =
-          Object.prototype.hasOwnProperty.call(body, 'max_rpm') || Object.prototype.hasOwnProperty.call(body, 'maxRpm')
+          Object.prototype.hasOwnProperty.call(body, 'max_rpm') ||
+          Object.prototype.hasOwnProperty.call(body, 'maxRpm') ||
+          Object.prototype.hasOwnProperty.call(body, 'rpm_limit')
         const explicitSessions = Object.prototype.hasOwnProperty.call(body, 'max_sessions')
         const readField = (snake, camel) =>
           Object.prototype.hasOwnProperty.call(body, snake) ? body[snake] : body[camel]
         const hasField = (snake, camel) =>
           Object.prototype.hasOwnProperty.call(body, snake) || Object.prototype.hasOwnProperty.call(body, camel)
         const rawConcurrency = readField('max_concurrency', 'maxConcurrency')
-        const rawRpm = readField('max_rpm', 'maxRpm')
+        const rawRpm = Object.prototype.hasOwnProperty.call(body, 'max_rpm')
+          ? body.max_rpm
+          : Object.prototype.hasOwnProperty.call(body, 'maxRpm')
+            ? body.maxRpm
+            : body.rpm_limit
         const rawSessions = body.max_sessions
         const validInteger = (value, min, max) =>
           typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= min && value <= max
@@ -6254,6 +7255,7 @@ export function createPanelHandler(ctx) {
               allocated = proxyPool.allocateForVm(id, {
                 ownerUserId: vm.owner_user_id || null,
                 role: ident.role,
+                allowPlatformFallback: afoCfg.allow_platform_proxy_fallback,
               })
             } catch (e) {}
           }
@@ -6288,11 +7290,12 @@ export function createPanelHandler(ctx) {
           } catch (e) {}
         }
         const createBindSubscription =
-          !req.apiKeyKind && ident.role === 'admin' && !!ident.user && sameOriginPost(req, cfg.base_url)
+          (!req.apiKeyKind && ident.role === 'admin' && !!ident.user && sameOriginPost(req, cfg.base_url)) ||
+          (afoCfg.auto_bind_crag_subscription && ident.role === 'admin' && (delegated || req.apiKeyKind === 'master'))
         if (!startError && startNow && hasExit(vm)) {
           let boot
           try {
-            boot = await startSlotReady(vm, cfg.paths.project, {
+            boot = await (ctx.startSlotReady || startSlotReady)(vm, cfg.paths.project, {
               routing: ctx.routingConfig,
               bindSubscription: createBindSubscription,
             })
@@ -6327,11 +7330,28 @@ export function createPanelHandler(ctx) {
           patchVmRecord(cfg.paths.project, id, { status: 'stopped' })
         }
         const saved = getVm(cfg.paths.project, id) || vm
+        const savedSupplier =
+          ident.role === 'admin'
+            ? supplierTagStore.applyFromBody('vm', id, body, {
+                fallbackOwnerId: saved.owner_user_id || null,
+                afoMode: afoCfg.enabled,
+                defaultSource: afoCfg.enabled ? 'afo' : 'manual',
+              })
+            : null
+        const savedSummary = summarizeVm(saved, cfg.paths.project, ctx.routingConfig)
         return json(
           res,
           200,
           panel.ok({
-            vm: panel.publicVmBootView(summarizeVm(saved, cfg.paths.project, ctx.routingConfig)),
+            vm: attachSupplierFields(
+              {
+                ...panel.publicVmBootView(savedSummary),
+                kernel: savedSummary.kernel || null,
+                dataplane: savedSummary.dataplane || null,
+                owner_user_id: savedSummary.owner_user_id ?? null,
+              },
+              savedSupplier,
+            ),
             allocated_proxy: panel.publicAllocatedProxy(proxyPool, allocated, {
               nodeId: saved.node_id || nodeId || null,
               role: ident.role,
@@ -6371,7 +7391,10 @@ export function createPanelHandler(ctx) {
           res,
           200,
           panel.ok({
-            vm: panel.publicVmBootView(summarizeVm(vm, cfg.paths.project, ctx.routingConfig)),
+            vm: attachSupplierFields(
+              panel.publicVmBootView(summarizeVm(vm, cfg.paths.project, ctx.routingConfig)),
+              supplierTagStore.get('vm', id),
+            ),
             allocated_proxy: panel.publicAllocatedProxy(proxyPool, bound, {
               nodeId: vm.node_id || null,
               role: panelIdentity(req).role,
@@ -6439,7 +7462,10 @@ export function createPanelHandler(ctx) {
             res,
             200,
             panel.ok({
-              vm: summarizeVm(vm, cfg.paths.project, ctx.routingConfig),
+              vm: attachSupplierFields(
+                summarizeVm(vm, cfg.paths.project, ctx.routingConfig),
+                supplierTagStore.get('vm', id),
+              ),
               runtime: panel.publicRuntimeView(vm.runtime) || GATEWAY_CAPABILITIES.runtime,
               kernel: GATEWAY_CAPABILITIES.kernel,
               halt: panel.publicSlotBoot(halt),
@@ -6510,6 +7536,7 @@ export function createPanelHandler(ctx) {
               account,
               catalogClientVersion: ctx.routingConfig.codex?.catalog_client_version,
               routingConfig: ctx.routingConfig,
+              poolScheduler: ctx.poolScheduler,
             })
             return json(res, 200, panel.ok(committed))
           }
@@ -6609,7 +7636,10 @@ export function createPanelHandler(ctx) {
             res,
             200,
             panel.ok({
-              vm: summarizeVm(existing, cfg.paths.project, ctx.routingConfig),
+              vm: attachSupplierFields(
+                summarizeVm(existing, cfg.paths.project, ctx.routingConfig),
+                supplierTagStore.get('vm', vmId),
+              ),
               proxy_used: !!proxyUrl,
               oauth_email: existing.claude.email,
               has_refresh: existing.claude.has_refresh,
@@ -6736,6 +7766,7 @@ export function createPanelHandler(ctx) {
               existing,
               catalogClientVersion: ctx.routingConfig.codex?.catalog_client_version,
               routingConfig: ctx.routingConfig,
+              poolScheduler: ctx.poolScheduler,
               account: {
                 access_token: oauth.access_token,
                 refresh_token: oauth.refresh_token,
@@ -7006,28 +8037,39 @@ export function createPanelHandler(ctx) {
           }
           // 共锁（key=codex:<vmId>）且锁内重读凭证：等待期间并发方轮换出的新票
           // 直接采用，不用锁外捕获的旧 RT 重放、也不用旧票元数据落盘。
-          const tok = await withCredentialRefreshLock(`codex:${id}`, async () => {
-            const current = readCodexAccounts(cfg.paths.project, id)[0] || {}
-            const liveRefreshToken = String(current.refresh_token || '').trim()
-            if (!liveRefreshToken) return { ok: false, error: 'credential_mode_unsupported' }
-            const result = await refreshCodexAccessToken({
-              refreshToken: liveRefreshToken,
-              proxyUrl: hostProxyUrlForVm(vm),
+          let tok
+          try {
+            tok = await withCredentialRefreshLock(`codex:${id}`, async () => {
+              const current = readCodexAccounts(cfg.paths.project, id)[0] || {}
+              const liveRefreshToken = String(current.refresh_token || '').trim()
+              if (!liveRefreshToken) return { ok: false, error: 'credential_mode_unsupported' }
+              const result = await refreshCodexAccessToken({
+                refreshToken: liveRefreshToken,
+                proxyUrl: hostProxyUrlForVm(vm),
+              })
+              if (!result?.ok) return result
+              const latest = readCodexAccounts(cfg.paths.project, id)[0] || {}
+              if (latest.refresh_token && latest.refresh_token !== liveRefreshToken) {
+                // 并发方已轮换：直接采用其新票，本方轮换结果作废。
+                return { ok: true, adopted: true }
+              }
+              upsertCodexAccount(cfg.paths.project, id, {
+                access_token: result.access_token,
+                refresh_token: result.refresh_token,
+                id_token: result.id_token || latest.id_token,
+                expires_at: result.expires_at || latest.expires_at,
+              })
+              return result
             })
-            if (!result?.ok) return result
-            const latest = readCodexAccounts(cfg.paths.project, id)[0] || {}
-            if (latest.refresh_token && latest.refresh_token !== liveRefreshToken) {
-              // 并发方已轮换：直接采用其新票，本方轮换结果作废。
-              return { ok: true, adopted: true }
+          } catch (err) {
+            if (err?.code === 'oauth_refresh_lock_busy') {
+              return json(res, 409, {
+                ok: false,
+                error: { code: 'refresh_in_progress', message: 'GPT OAuth 凭证正在由其他实例刷新，请稍后重试' },
+              })
             }
-            upsertCodexAccount(cfg.paths.project, id, {
-              access_token: result.access_token,
-              refresh_token: result.refresh_token,
-              id_token: result.id_token || latest.id_token,
-              expires_at: result.expires_at || latest.expires_at,
-            })
-            return result
-          })
+            throw err
+          }
           if (tok?.error === 'credential_mode_unsupported') {
             return json(res, 400, {
               ok: false,
@@ -7058,6 +8100,7 @@ export function createPanelHandler(ctx) {
           // upsert 已在锁内完成（并发轮换时采用对方新票）；成功=活票：
           // 清掉 grant-death 内存 hold 与陈旧吊销标。
           clearOpenAIAccountHold(id)
+          ctx.poolScheduler?.unrestCodexNode?.(id)
           try {
             persistCodexCredentialState(cfg.paths.project, id, { error: null })
           } catch {}
@@ -7101,6 +8144,17 @@ export function createPanelHandler(ctx) {
         return json(res, 200, result)
       }
       if (req.method === 'GET' && p === '/api/panel/health-probe') {
+        let geminiCatalog = null
+        try {
+          if (typeof ctx.geminiScheduler?.catalog === 'function') {
+            geminiCatalog = await ctx.geminiScheduler.catalog()
+          }
+        } catch {}
+        const catalog = {
+          anthropic: listPlatformCatalogModels('anthropic'),
+          openai: listPlatformCatalogModels('openai'),
+          google: listPlatformCatalogModels('google', { geminiCatalog }),
+        }
         return json(
           res,
           200,
@@ -7108,6 +8162,7 @@ export function createPanelHandler(ctx) {
             config: ctx.healthMonitor?.getConfig?.() || ctx.routingConfig.health_probe,
             snapshot: ctx.healthMonitor?.getSnapshot?.() || null,
             snapshots: ctx.healthMonitor?.getSnapshots?.() || null,
+            catalog,
           }),
         )
       }
@@ -7115,7 +8170,19 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 4096).catch(() => ({}))
         const platform =
           typeof body?.platform === 'string' && body.platform.trim() ? body.platform.trim().toLowerCase() : 'all'
-        const snapshot = await ctx.healthMonitor.runRealProbe({ platform })
+        const model = typeof body?.model === 'string' ? body.model.trim() : ''
+        const snapshot = await ctx.healthMonitor.runRealProbe({ platform, ...(model ? { model } : {}) })
+        let geminiCatalog = null
+        try {
+          if (typeof ctx.geminiScheduler?.catalog === 'function') {
+            geminiCatalog = await ctx.geminiScheduler.catalog()
+          }
+        } catch {}
+        const catalog = {
+          anthropic: listPlatformCatalogModels('anthropic'),
+          openai: listPlatformCatalogModels('openai'),
+          google: listPlatformCatalogModels('google', { geminiCatalog }),
+        }
         return json(
           res,
           200,
@@ -7123,6 +8190,7 @@ export function createPanelHandler(ctx) {
             config: ctx.healthMonitor.getConfig(),
             snapshot,
             snapshots: ctx.healthMonitor.getSnapshots?.() || null,
+            catalog,
           }),
         )
       }
@@ -7149,7 +8217,20 @@ export function createPanelHandler(ctx) {
       }
       // GET /api/panel/usage
       if (req.method === 'GET' && p === '/api/panel/usage') {
-        return json(res, 200, panel.buildUsage({ accountQuota, cfg, requestLog }))
+        const ident = panelIdentity(req)
+        const bypass = url.searchParams.get('refresh') === '1'
+        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+          'panel',
+          {
+            ep: 'usage',
+            scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
+            project: cfg?.paths?.project || null,
+            role: ident.role,
+          },
+          () => panel.buildUsageAsync({ accountQuota, cfg, requestLog, bypass }),
+          { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
+        )
+        return sendCachedJson(req, res, 200, payload)
       }
       // GET /api/panel/models
       if (req.method === 'GET' && p === '/api/panel/models') {
@@ -7406,6 +8487,10 @@ export function createPanelHandler(ctx) {
           resolveGeminiProxy: (proxyId, envId) => {
             const ownerUserId = ctx.geminiOwnersRepo?.getOwner?.(envId) ?? null
             return geminiProxyFor(ctx.proxyPool, proxyId, { ownerUserId })
+          },
+          resolveGeminiProxyEgressOptions: (proxyId, envId) => {
+            const ownerUserId = ctx.geminiOwnersRepo?.getOwner?.(envId) ?? null
+            return geminiProxyEgressOptionsFor(ctx.proxyPool, proxyId, { ownerUserId })
           },
           apiEndpointStore: ctx.apiEndpointStore,
           cfg,
@@ -8331,6 +9416,18 @@ export function createPanelHandler(ctx) {
     }
 
     return false
+  }
+
+  return async function handlePanel(req, res, url) {
+    const out = await handlePanelInner(req, res, url)
+    const status = res?.[PANEL_STATUS_SYM] ?? res?.statusCode ?? 200
+    if (out !== false && status < 400) {
+      invalidateCachesForPanelMutation(req.method, url.pathname)
+      if (shouldSyncSchedulerOnMutation(req.method, url.pathname)) {
+        notifySchedulerConfigChanged(`${req.method}:${url.pathname}`)
+      }
+    }
+    return out
   }
 }
 
