@@ -97,7 +97,7 @@ jobs:
 
   image:
     needs: [node, go, web]
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
       packages: write
