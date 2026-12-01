@@ -4,8 +4,10 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import {
+  CRAG_PINNED_RELEASES,
   describeKernelCatalog,
   listKernelReleases,
   pullKernelRelease,
@@ -151,6 +153,39 @@ function writeIssuerPins(root, files) {
   fs.mkdirSync(path.join(root, 'deploy'), { recursive: true })
   fs.writeFileSync(path.join(root, 'deploy/payload.json'), JSON.stringify({ crag_release: 'v1.2.3', files }))
 }
+
+test('payload.json CRAG pin and the catalog recommended entry agree on tag, tarball and manifest digests', () => {
+  // A mistyped size or sha256 here only surfaces when an operator pulls the kernel in production.
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+  const payload = JSON.parse(fs.readFileSync(path.join(root, 'deploy/payload.json'), 'utf8'))
+  const pin = CRAG_PINNED_RELEASES.find((entry) => entry.tag === payload.crag_release)
+  assert.ok(pin, `catalog has no entry for ${payload.crag_release}`)
+  const tarball = payload.files.find((file) => file.asset === 'crag-v2-licensed-amd64.tar.gz')
+  const manifest = payload.files.find((file) => file.path === 'share/crag/kernels/v2/amd64/manifest.json')
+  assert.equal(pin.size, tarball.size)
+  assert.equal(pin.sha256, tarball.sha256)
+  assert.equal(pin.manifestSha256, manifest.sha256)
+  // Exactly the pinned release is recommended; older entries must say they are historical.
+  assert.deepEqual(
+    CRAG_PINNED_RELEASES.filter((entry) => /推荐/.test(entry.label || '') && !/历史/.test(entry.label)).map(
+      (entry) => entry.tag,
+    ),
+    [payload.crag_release],
+  )
+})
+
+test('payload.json versioned CRAG assets are named after the pinned release version', () => {
+  // The loader, encrypted payload and manifest are the only assets whose release names embed the version;
+  // forgetting to rename one while bumping the pin points fetch-payload at the previous release's file.
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+  const payload = JSON.parse(fs.readFileSync(path.join(root, 'deploy/payload.json'), 'utf8'))
+  const version = /^payload-\d{4}\.\d{2}\.\d{2}-crag-(\d+\.\d+\.\d+)$/.exec(payload.crag_release)?.[1]
+  assert.ok(version, `unexpected crag_release tag ${payload.crag_release}`)
+  const assetFor = (file) => payload.files.find((entry) => entry.path === `share/crag/kernels/v2/amd64/${file}`)?.asset
+  assert.equal(assetFor('crag-v2'), `crag-v2-amd64-v${version}-crag-v2`)
+  assert.equal(assetFor('crag-v2.payload.enc'), `crag-v2-amd64-v${version}-crag-v2.payload.enc`)
+  assert.equal(assetFor('manifest.json'), `crag-v2-amd64-v${version}-manifest.json`)
+})
 
 test('catalog exposes exactly two products with honest versions and no paths or license initialization', (t) => {
   const root = fixture(t)

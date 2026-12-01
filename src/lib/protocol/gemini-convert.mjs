@@ -67,6 +67,8 @@ const SIG_RAW = 'r'
 const SIG_END = '__'
 const NAME_LEAD = '_x_'
 const GEMINI_NS = 'default_api'
+// Keep diagnostic source names off the IR events consumed by downstream encoders.
+const rawToolCallNames = new WeakMap()
 const INTERRUPTED_TOOL_NOTE = '[The result of this tool call is unavailable: the turn was interrupted.]'
 const TRANSIT_DEFENSE_FALLBACK_TEXT = '.'
 const EMPTY_TOOL_OK_TEXT = 'Command executed successfully.'
@@ -546,6 +548,11 @@ export function geminiToolNameFromCall(name) {
   }
   if (s.startsWith(NAME_LEAD)) s = s.slice(NAME_LEAD.length)
   return s
+}
+
+function diagnosticToolName(name) {
+  const clean = String(name || '').replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '')
+  return JSON.stringify(clean.length > 120 ? `${clean.slice(0, 119)}…` : clean)
 }
 
 // Leave room for CRAGGemini's 9-char `mcp_crag_` prefix so `mcp_crag_<wireName>`
@@ -4369,13 +4376,11 @@ export function parseGeminiSseFrame(frame) {
   }
   if (eventName === 'kin_provider_result') {
     const raw = dataLines.join('\n').trim()
-    if (!raw) return { kind: 'ignore' }
     try {
       const parsed = JSON.parse(raw)
-      return isPlainObject(parsed) ? { kind: 'provider_result', data: parsed } : { kind: 'ignore' }
-    } catch {
-      return { kind: 'ignore' }
-    }
+      if (isPlainObject(parsed)) return { kind: 'provider_result', data: parsed }
+    } catch {}
+    return { kind: 'invalid', message: 'Invalid JSON object in provider result SSE frame' }
   }
   if (eventName === 'error') {
     const raw = dataLines.join('\n')
@@ -4458,6 +4463,7 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
   let reportedModel = null
   let sawTool = false
   let stopped = false
+  const finishReasons = new Set()
   let searched = false
   let mergedRawUsage = null
   let latestUsage = null
@@ -4468,10 +4474,12 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
     const next = mergedRawUsage ? { ...mergedRawUsage } : {}
     let changed = false
     for (const [k, v] of Object.entries(raw)) {
-      if (v != null) {
-        next[k] = v
-        changed = true
-      }
+      if (v == null) continue
+      // usageMetadata is cumulative within one stream: a later 0 (e.g. the synthetic terminal
+      // frame of a tool turn) must not erase a counter an earlier frame already reported.
+      if (v === 0 && typeof next[k] === 'number' && next[k] > 0) continue
+      next[k] = v
+      changed = true
     }
     if (!changed && !mergedRawUsage) return null
     mergedRawUsage = next
@@ -4524,7 +4532,16 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
           const sig = typeof part.thoughtSignature === 'string' ? part.thoughtSignature : ''
           const name = geminiToolNameFromCall(part.functionCall.name)
           const args = isPlainObject(part.functionCall.args) ? part.functionCall.args : {}
-          emit({ kind: 'tool_call', id: rawId, signedId: signedToolCallId(rawId, sig), name, args, signature: sig })
+          const event = {
+            kind: 'tool_call',
+            id: rawId,
+            signedId: signedToolCallId(rawId, sig),
+            name,
+            args,
+            signature: sig,
+          }
+          rawToolCallNames.set(event, part.functionCall.name)
+          emit(event)
         } else if (part.thought === true) {
           if (typeof part.text === 'string' && part.text) {
             emit({ kind: 'thinking', text: part.text })
@@ -4566,6 +4583,7 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
       }
 
       const finishReason = candidate.finishReason
+      if (typeof finishReason === 'string' && finishReason) finishReasons.add(finishReason)
       if (
         typeof finishReason === 'string' &&
         finishReason &&
@@ -4645,6 +4663,9 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
     },
     get usage() {
       return latestUsage
+    },
+    get finishReasons() {
+      return finishReasons
     },
     get sawFinish() {
       return stopped
@@ -4868,7 +4889,9 @@ export function createGeminiRestoreTransform(
             code: 'gemini_inference_invalid_output',
             reason: 'undeclared_tool_call',
             localError: true,
-            message: 'Upstream returned an undeclared function call.',
+            message:
+              `Upstream returned an undeclared function call. rawName=${diagnosticToolName(rawToolCallNames.get(event) ?? event.name)}, cleanName=${diagnosticToolName(cleanName)}` +
+              (entry?.wireName ? `, wireName=${diagnosticToolName(entry.wireName)}` : ''),
           })
           return
         }

@@ -43,10 +43,26 @@ const baseFor = (root, kernel) =>
   kernel === 'crag' ? path.join(root, 'share/crag/kernels/v2') : path.join(root, 'share/wrap-cli-releases')
 const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
-const CRAG_PINNED_RELEASES = [
+export const CRAG_PINNED_RELEASES = [
+  {
+    tag: 'payload-2026.12.01-crag-5.0.0',
+    label:
+      '5.0.0（推荐）授权字段 AAD 绑定与兼容桥（签发端默认 legacy，存量授权继续有效）、定向 VMP、fat LTO，密钥零轮换',
+    size: 166711241,
+    manifestSha256: 'fa4bb2be3991efb0f7d4a0bcc38aa63a6747d745832f4f73fcb21bd9e102f285',
+    sha256: '0834b9bad7abc991385ed268a600dacaabfbb5b66a0ee2da6f8d185d37316632',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.5',
+    label:
+      '4.0.5（历史·建议改用 5.0.0）修复 Mode B 零注入缺失 billing header prompt_version=、对齐 cli/human 入口与 PromptSpec SSOT',
+    size: 169916088,
+    manifestSha256: '48da0b148da0605d444b431fff97e1f1bfa9c39a545c5fe36eb5ba7aa1ce2667',
+    sha256: 'fed4fb5d741506eafff6e11ef2dac3fbaa03b1df2ced322ebf61ac251ee76763',
+  },
   {
     tag: 'payload-2026.11.30-crag-4.0.4',
-    label: '4.0.4（推荐）内嵌 2.1.321 协议规范 SSOT、静默剥离超版本未知字段并强制原子 Feature↔Beta 配对',
+    label: '4.0.4（历史·建议改用 4.0.5）内嵌 2.1.321 协议规范 SSOT（Mode B 零注入缺失 billing header prompt_version=）',
     size: 170015568,
     manifestSha256: '322d7b63cf6be816784b5937a6c9d2730c7927d4d7be156c63d43ccba1918a67',
     sha256: '8d8671687ac2ef442e13dc5a79a382e7a6acddef94472975ff6228b0ef802445',

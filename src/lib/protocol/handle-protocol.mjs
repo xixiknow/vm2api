@@ -130,6 +130,7 @@ import {
   passthroughUpstreamError,
   rewriteClient503To429,
   rewritePoolErrorForClient,
+  sanitizeClientLicenseInvalidError,
   validateRequestBody,
   mapModelError,
   extractErrorLogFields,
@@ -554,8 +555,12 @@ export function createHandleProtocol(deps) {
     } catch {}
   }
 
-  function respondKeyGateError(res, gate) {
+  function respondKeyGateError(res, gate, logBag) {
     const err = makeApiKeyGateError(gate)
+    // Response finish persists logBag. Record the same normalized error before
+    // sending it, so a local concurrency gate is not logged as an opaque upstream 429.
+    logBag.error_code = err.body.error.code
+    logBag.error_message = err.body.error.message
     if (err.headers) {
       for (const [header, value] of Object.entries(err.headers)) {
         if (value != null) res.setHeader?.(header, value)
@@ -605,9 +610,7 @@ export function createHandleProtocol(deps) {
     const gate = await acquireManagedKey(managedKey)
     if (!gate.ok) {
       stats.errors++
-      logBag.error_code = gate.code
-      logBag.error_message = gate.message
-      return respondKeyGateError(res, gate)
+      return respondKeyGateError(res, gate, logBag)
     }
     try {
       return await run()
@@ -775,8 +778,18 @@ export function createHandleProtocol(deps) {
     if (!policyRefusal && Number(result?.retryAfterSec) > 0) {
       mapped.retryAfterSec = Math.max(1, Math.ceil(Number(result.retryAfterSec)))
     }
-    const clientMapped = rewriteClient503To429(mapped, { panelDiagnostics })
-    if (!policyRefusal && result?.headers && typeof result.headers === 'object') {
+    const rewritten503 = rewriteClient503To429(mapped, { panelDiagnostics })
+    const clientMapped = sanitizeClientLicenseInvalidError(rewritten503, {
+      panelDiagnostics,
+      originalBody: result?.body,
+    })
+    const licenseMasked = clientMapped !== rewritten503
+    if (licenseMasked) {
+      console.warn(
+        `[crag-license] masked license_invalid for client request=${logBag.request_id || 'unknown'} vm=${logBag.vm_id || 'unknown'} raw=${String(originalMessage || mapped.body?.error?.message || '').slice(0, 200)}`,
+      )
+    }
+    if (!policyRefusal && !licenseMasked && result?.headers && typeof result.headers === 'object') {
       clientMapped.headers = result.headers
     }
     return clientMapped
@@ -1207,12 +1220,18 @@ export function createHandleProtocol(deps) {
     cancelSessionId = '',
     tenantId = '',
     gatewayRequestId = null,
+    licenseInvalidRetryState = null,
   }) {
     const assembler = createClaudeMessageAssembler()
     const skipResponseHeaders = createResponseHeadersSseFilter()
     const workerResult = await dispatchStreamInference({
       exec: candidate.exec,
       admitCragInference: deps.admitCragInference,
+      resyncCragLicense: deps.resyncCragLicense,
+      licenseInvalidRetryState,
+      ...(deps.licenseInvalidRetryDelayMs != null
+        ? { licenseInvalidRetryDelayMs: deps.licenseInvalidRetryDelayMs }
+        : {}),
       body,
       reqHeaders,
       timeoutMs,
@@ -1274,6 +1293,7 @@ export function createHandleProtocol(deps) {
     }
     if (typeof res?.on === 'function') res.on('finish', wrapped)
     else if (typeof res?.once === 'function') res.once('finish', wrapped)
+    return wrapped
   }
 
   async function handleProtocol(req, res, protocol, pathName, routeMeta = null) {
@@ -1289,6 +1309,12 @@ export function createHandleProtocol(deps) {
       if (req && typeof req === 'object') {
         if ('rawBodyBytes' in req) req.rawBodyBytes = null
         if ('rawBody' in req) req.rawBody = null
+      }
+      // The client can hang up before `finish` fires (a relay closes as soon as it reads the terminal event);
+      // `writableFinished` is no evidence either way once the socket is gone. The handler returned normally, so
+      // the record is final: persist it instead of dropping a billed request. The callback runs at most once.
+      if (!threw && typeof logCtx?._persistLogOnGone === 'function' && (res?.destroyed || res?.closed)) {
+        logCtx._persistLogOnGone()
       }
       settleProtocolLogOnExit(res, logCtx, threw)
     }
@@ -1341,7 +1367,7 @@ export function createHandleProtocol(deps) {
     }
     res.once('close', discardToolPrune)
     req.once('aborted', discardToolPrune)
-    onResponseFinishOnce(res, () => {
+    logCtx._persistLogOnGone = onResponseFinishOnce(res, () => {
       try {
         const usage = logBag.usage || {}
         toolPruneAttempt?.commit({
@@ -3047,7 +3073,7 @@ export function createHandleProtocol(deps) {
         const gate = await acquireManagedKey(managedKey)
         if (!gate.ok) {
           stats.errors++
-          return respondKeyGateError(res, gate)
+          return respondKeyGateError(res, gate, logBag)
         }
       }
       const clientAbort = bindClientAbort(req, res)
@@ -3467,7 +3493,7 @@ export function createHandleProtocol(deps) {
       const gate = await acquireManagedKey(managedKey)
       if (!gate.ok) {
         stats.errors++
-        return respondKeyGateError(res, gate)
+        return respondKeyGateError(res, gate, logBag)
       }
     }
 
@@ -3479,6 +3505,7 @@ export function createHandleProtocol(deps) {
       clientStream && protocol === 'anthropic.messages'
         ? createAnthropicSseErrorRemapper({
             strictPassthrough: strictPassthroughAtIngress,
+            panelDiagnostics,
             isStarted: () => streamTracker?.hasStarted() === true,
             // The client is told to retry, so the real cause has to survive here or
             // it survives nowhere: this relay path sets no other logBag fields, and
@@ -3619,6 +3646,7 @@ export function createHandleProtocol(deps) {
         }
       }
     }
+    const licenseInvalidRetryState = { retried: false }
     let result
     try {
       result = await getFailoverRunner().run({
@@ -4389,6 +4417,7 @@ export function createHandleProtocol(deps) {
               cancelSessionId: String(outboundReqHeaders?.['x-claude-code-session-id'] || ''),
               tenantId,
               gatewayRequestId: logCtx.request_id,
+              licenseInvalidRetryState,
             })
           }
           const publicStream = replayScope ? createIssuedToolStream() : null
@@ -4420,6 +4449,11 @@ export function createHandleProtocol(deps) {
             const streamed = await dispatchStreamInference({
               exec: candidate.exec,
               admitCragInference: deps.admitCragInference,
+              resyncCragLicense: deps.resyncCragLicense,
+              licenseInvalidRetryState,
+              ...(deps.licenseInvalidRetryDelayMs != null
+                ? { licenseInvalidRetryDelayMs: deps.licenseInvalidRetryDelayMs }
+                : {}),
               cacheTtl,
               preserveCacheBreakpoints,
               cliHop: attemptMeta?.cliHop === true,
