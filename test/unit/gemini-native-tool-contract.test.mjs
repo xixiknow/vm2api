@@ -15,6 +15,7 @@ import { applyMigrations } from '../../src/lib/db/database.mjs'
 import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { mapCragWorkerError } from '../../src/lib/gemini/direct-client.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import {
@@ -266,6 +267,8 @@ function fixture({
   inferenceEvidence,
   onDispatch,
   responseHeaders = {},
+  responseStatus = 200,
+  directOutcome,
   responseFactory = () => Readable.from(frames),
   streamSilenceGraceMs,
   thinkingCommitGraceMs,
@@ -280,7 +283,7 @@ function fixture({
     calls++
     onDispatch?.(scheduler.inflightOf(envIds[0]))
     const response = Object.assign(responseFactory(calls), {
-      statusCode: 200,
+      statusCode: responseStatus,
       headers: { 'content-type': 'text/event-stream', ...responseHeaders },
     })
     responses.push(response)
@@ -298,6 +301,7 @@ function fixture({
           }),
           openDirectStream: async (_target, opts) => {
             directCalls.push(opts)
+            if (directOutcome) return directOutcome()
             return { ok: true, res: openStream() }
           },
           cancelDirectTurn: async () => {
@@ -605,6 +609,212 @@ for (const protocol of ['anthropic', 'gemini']) {
 const tools = [{ type: 'function', name: 'known', parameters: { type: 'object', properties: {} } }]
 const requestBody = (extra = {}) => ({ model, input: 'synthetic check', tools, ...extra })
 const parse = (extra = {}) => parseInboundToGemini('openai-responses', requestBody(extra))
+
+for (const [protocol, native] of [
+  ['openai-responses', true],
+  ['openai-chat', true],
+  ['anthropic', true],
+  ['gemini', true],
+  ['gemini', false],
+]) {
+  test(`local tool drain uses provider model evidence, not ${protocol} model echo (native=${native})`, async () => {
+    for (const scenario of [
+      { label: 'zero usage', drain: true },
+      { label: 'missing usage', usage: null, drain: true },
+      { label: 'unknown usage', usage: { unknown: 1 }, drain: true },
+      { label: 'blank provider model', evidence: { model: ' ', reported_model: '', model_version: null }, drain: true },
+      { label: 'unbound zero usage', bound: false, drain: false },
+      { label: 'unbound missing usage', bound: false, usage: null, drain: false },
+      { label: 'nonzero usage', usage: { input_tokens: 1, output_tokens: 0 }, drain: false },
+      ...['model', 'reported_model', 'model_version'].flatMap((key) => [
+        { label: `body ${key}`, evidence: { [key]: 'provider-new-version' }, drain: false },
+        { label: `header ${key}`, header: { [key]: 'provider-new-version' }, drain: false },
+      ]),
+      ...(protocol === 'gemini' ? [{ label: 'native modelVersion', modelVersion: model, drain: false }] : []),
+    ]) {
+      const completed = []
+      const removed = []
+      const convId = 'gc_abcdef0123456789abcdef01'
+      const echoedModel = 'formatted-model-echo'
+      const zeroUsage = { input_tokens: 0, output_tokens: 0, total_tokens: 0 }
+      const f = fixture({
+        native,
+        attemptsRepo: {
+          complete: (id) => completed.push(id),
+          removeByRequestId: (id) => removed.push(id),
+        },
+        responseHeaders: scenario.header ? { 'x-kin-provider-result': JSON.stringify(scenario.header) } : {},
+        responseFactory: (turn) => {
+          const usage = turn === 1 ? { input_tokens: 10, output_tokens: 5 } : (scenario.usage ?? zeroUsage)
+          const includeUsage = turn === 1 || scenario.usage !== null
+          const callId = `call_${turn}`
+          let frames
+          if (protocol === 'openai-responses') {
+            const response = { id: `resp_${turn}`, model: echoedModel }
+            const tool = { type: 'function_call', id: `fc_${turn}`, call_id: callId, name: 'known', arguments: '{}' }
+            frames = [
+              frame({ type: 'response.created', response: { ...response, status: 'in_progress' } }),
+              frame({ type: 'response.in_progress', response: { ...response, status: 'in_progress' } }),
+              frame({
+                type: 'response.completed',
+                response: { ...response, status: 'completed', output: [tool], ...(includeUsage ? { usage } : {}) },
+              }),
+            ]
+          } else if (protocol === 'openai-chat') {
+            frames = [
+              frame({
+                id: `chat_${turn}`,
+                model: echoedModel,
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      tool_calls: [
+                        { index: 0, id: callId, type: 'function', function: { name: 'known', arguments: '{}' } },
+                      ],
+                    },
+                    finish_reason: 'tool_calls',
+                  },
+                ],
+                ...(includeUsage
+                  ? { usage: { prompt_tokens: usage.input_tokens, completion_tokens: usage.output_tokens } }
+                  : {}),
+              }),
+              'data: [DONE]\n\n',
+            ]
+          } else if (protocol === 'anthropic') {
+            const event = (type, data = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+            frames = [
+              event('message_start', {
+                message: { id: `msg_${turn}`, model: echoedModel, ...(includeUsage ? { usage } : {}) },
+              }),
+              event('content_block_start', {
+                index: 0,
+                content_block: { type: 'tool_use', id: callId, name: 'known', input: {} },
+              }),
+              event('content_block_stop', { index: 0 }),
+              event('message_delta', { delta: { stop_reason: 'tool_use' } }),
+              event('message_stop'),
+            ]
+          } else {
+            frames = [
+              frame({
+                candidates: [
+                  {
+                    content: { role: 'model', parts: [{ functionCall: { id: callId, name: 'known', args: {} } }] },
+                    finishReason: 'STOP',
+                  },
+                ],
+                ...(turn === 1 || scenario.modelVersion ? { modelVersion: model } : {}),
+                ...(includeUsage
+                  ? {
+                      usageMetadata: {
+                        promptTokenCount: usage.input_tokens,
+                        candidatesTokenCount: usage.output_tokens,
+                      },
+                    }
+                  : {}),
+              }),
+            ]
+          }
+          frames.push(
+            `event: kin_provider_result\ndata: ${JSON.stringify({
+              provider_complete: true,
+              conversation_id: convId,
+              awaiting_tool_results: true,
+              ...(turn === 2 ? scenario.evidence : {}),
+              ...(includeUsage ? { usage } : {}),
+            })}\n\n`,
+          )
+          return Readable.from(frames)
+        },
+      })
+      const run = (continuation) => {
+        if (protocol === 'openai-responses')
+          return f.call(
+            requestBody({
+              stream: true,
+              input: continuation ? [{ type: 'function_call_output', call_id: 'call_1', output: 'ok' }] : 'check',
+            }),
+          )
+        if (protocol === 'openai-chat')
+          return f.call(
+            {
+              model,
+              stream: true,
+              tools: [{ type: 'function', function: tools[0] }],
+              messages: [
+                { role: 'user', content: 'check' },
+                ...(continuation
+                  ? [
+                      {
+                        role: 'assistant',
+                        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'known', arguments: '{}' } }],
+                      },
+                      { role: 'tool', tool_call_id: 'call_1', content: 'ok' },
+                    ]
+                  : []),
+              ],
+            },
+            { path: '/v1/chat/completions' },
+          )
+        if (protocol === 'anthropic')
+          return f.call(
+            {
+              model,
+              stream: true,
+              max_tokens: 100,
+              tools: [{ name: 'known', input_schema: { type: 'object' } }],
+              messages: [
+                { role: 'user', content: 'check' },
+                ...(continuation
+                  ? [
+                      { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'known', input: {} }] },
+                      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'ok' }] },
+                    ]
+                  : []),
+              ],
+            },
+            { path: '/v1/messages' },
+          )
+        return f.call(
+          {
+            tools: [{ functionDeclarations: [{ name: 'known', parameters: { type: 'object' } }] }],
+            contents: [
+              { role: 'user', parts: [{ text: 'check' }] },
+              ...(continuation
+                ? [
+                    { role: 'model', parts: [{ functionCall: { id: 'call_1', name: 'known', args: {} } }] },
+                    {
+                      role: 'user',
+                      parts: [{ functionResponse: { id: 'call_1', name: 'known', response: { output: 'ok' } } }],
+                    },
+                  ]
+                : []),
+            ],
+          },
+          { path: `/v1beta/models/${model}:streamGenerateContent?alt=sse` },
+        )
+      }
+      const first = await run(false)
+      assert.equal(first.status, 200, first.text)
+      assert.equal(f.logs[0].final_state, 'verified', first.text)
+      const second = await run(scenario.bound !== false)
+      assert.equal(second.status, 200, second.text)
+      assert.equal(f.logs[1].final_state, 'verified', second.text)
+      assert.equal(f.logs[1].merge_into_request_id, scenario.drain ? 'validation-0' : undefined, scenario.label)
+      assert.deepEqual(removed, scenario.drain ? ['validation-1'] : [], scenario.label)
+      assert.deepEqual(completed, scenario.drain ? ['validation-0'] : ['validation-0', 'validation-1'], scenario.label)
+      assert.equal(f.logs[1].upstream_model, protocol === 'gemini' ? model : echoedModel, scenario.label)
+      assert.equal(f.calls, 2)
+      assert.equal(f.logs[1].usage.input_tokens, scenario.usage?.input_tokens || 0, scenario.label)
+      assert.equal(f.logs[1].usage.output_tokens, 0, scenario.label)
+      assert.doesNotMatch(second.text, /kin_provider_result|providerModelVersion/)
+      if (protocol !== 'gemini') assert.match(second.text, new RegExp(`"model":"${echoedModel}"`))
+    }
+  })
+}
+
 const chunk = (names, extra = {}) => ({
   candidates: [
     {
@@ -3149,5 +3359,82 @@ test('KIN_GEMINI_THINKING_COMMIT_GRACE_MS env override supports 0ms immediate co
   } finally {
     if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
     else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
+  }
+})
+
+test('worker prompt_part_too_long envelope keeps its byte bounds through the scheduler error mapping (#2436)', async () => {
+  // Raw CRAGGemini `error_json` shape: string `error`, top-level `code`, `limit` and `actual`.
+  const envelope = {
+    error: 'cold-reseed ACP prompt length (196215 bytes) exceeds safe single-part limit (190000 bytes)',
+    code: 'prompt_part_too_long',
+    source: 'worker',
+    retryable: false,
+    failoverable: false,
+    limit: 190000,
+    actual: 196215,
+  }
+  for (const [name, body, expectDetails, native] of [
+    ['complete bounds', envelope, { reason: 'prompt_part_too_long', limit: 190000, actual: 196215 }, false],
+    ['missing bounds', { ...envelope, limit: undefined, actual: undefined }, undefined, false],
+    ['non-integer bounds', { ...envelope, limit: 190000.5, actual: '196215' }, undefined, false],
+    // Native direct client: the error object is mapCragWorkerError()'s own return value.
+    [
+      'native direct complete bounds',
+      envelope,
+      { reason: 'prompt_part_too_long', limit: 190000, actual: 196215 },
+      true,
+    ],
+    ['native direct missing bounds', { ...envelope, limit: undefined, actual: undefined }, undefined, true],
+  ]) {
+    const f = fixture({
+      native,
+      responseStatus: 400,
+      responseHeaders: { 'content-type': 'application/json' },
+      directOutcome: () => ({ ok: false, fallback: false, error: mapCragWorkerError(400, body) }),
+      responseFactory: () => Readable.from([Buffer.from(JSON.stringify(body))]),
+    })
+    await assert.rejects(
+      f.scheduler.stream({
+        model,
+        inboundProtocol: 'gemini',
+        rawInboundBody: { model, contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        wantStream: false,
+      }),
+      (err) => {
+        assert.equal(err.status, 400, name)
+        assert.equal(err.code, 'gemini_invalid_request', name)
+        assert.equal(err.workerCode, 'prompt_part_too_long', name)
+        assert.deepEqual(err.details, expectDetails, name)
+        return true
+      },
+      name,
+    )
+    // Same worker envelope through the real public handler: only complete bounds on a streaming
+    // Responses request become a `response.failed` terminal; anything else keeps the HTTP 400.
+    const g = fixture({
+      native,
+      responseStatus: 400,
+      responseHeaders: { 'content-type': 'application/json' },
+      directOutcome: () => ({ ok: false, fallback: false, error: mapCragWorkerError(400, body) }),
+      responseFactory: () => Readable.from([Buffer.from(JSON.stringify(body))]),
+    })
+    const out = await g.call({ model, input: 'hello', stream: true })
+    if (expectDetails) {
+      assert.equal(out.status, 200, name)
+      assert.equal(out.text.trim().split('\n\n').length, 1, name)
+      const [event, data] = out.text.trim().split('\n')
+      assert.equal(event, 'event: response.failed', name)
+      const failed = JSON.parse(data.slice('data: '.length)).response
+      assert.equal(failed.status, 'failed', name)
+      assert.deepEqual(failed.output, [], name)
+      assert.equal(failed.error.code, 'context_length_exceeded', name)
+      assert.equal(failed.error.limit, 190000, name)
+      assert.equal(failed.error.actual, 196215, name)
+      assert.doesNotMatch(out.text, /response\.completed|\[DONE\]/, name)
+    } else {
+      assert.equal(out.status, 400, name)
+      assert.equal(JSON.parse(out.text).error.code, 'gemini_invalid_request', name)
+    }
   }
 })

@@ -502,6 +502,7 @@ export const WORKER_BUSY_503_CODES = new Set(['queue_full', 'input_busy', 'ring_
 
 export const WORKER_UNAVAILABLE_503_CODES = new Set([
   'acp_worker_draining',
+  'memory_pressure',
   'native_unavailable',
   'kernel_stopping',
   'worker_channel_closed',
@@ -559,12 +560,25 @@ export function extractCragErrorFields(payload) {
     (typeof obj.appeal_url === 'string' && obj.appeal_url.trim()) ||
     (typeof nested?.appeal_url === 'string' && nested.appeal_url.trim()) ||
     null
+  let detailRetryable = null
+  let detailFailoverable = null
+  const parseOptionalBool = (val) => {
+    if (typeof val === 'boolean') return val
+    if (typeof val === 'string') {
+      const lower = val.trim().toLowerCase()
+      if (lower === 'true') return true
+      if (lower === 'false') return false
+    }
+    return null
+  }
   for (const item of details) {
     if (!item || typeof item !== 'object') continue
     if (typeof item.reason === 'string' && item.reason.trim()) {
       detailReasons.push(item.reason.trim())
     }
     if (item.metadata && typeof item.metadata === 'object') {
+      if (detailRetryable == null) detailRetryable = parseOptionalBool(item.metadata.retryable)
+      if (detailFailoverable == null) detailFailoverable = parseOptionalBool(item.metadata.failoverable)
       if (!appealUrl) {
         for (const key of ['appeal_url', 'appealUrl']) {
           const cand = item.metadata[key]
@@ -651,7 +665,7 @@ export function extractCragErrorFields(payload) {
         ? nested.retryable
         : typeof nestedDetailsObj?.retryable === 'boolean'
           ? nestedDetailsObj.retryable
-          : null
+          : detailRetryable
 
   const failoverable =
     typeof obj.failoverable === 'boolean'
@@ -660,7 +674,7 @@ export function extractCragErrorFields(payload) {
         ? nested.failoverable
         : typeof nestedDetailsObj?.failoverable === 'boolean'
           ? nestedDetailsObj.failoverable
-          : null
+          : detailFailoverable
 
   const contentRejected =
     obj.content_rejected === true ||
@@ -835,6 +849,21 @@ function mapEffective403(obj, message, makeErr, extracted = null) {
 }
 
 /**
+ * CRAGGemini reports the `prompt_part_too_long` byte bounds as top-level `limit` / `actual`
+ * (raw envelope) or inside a nested `error` object. Only a safe-integer pair is trusted.
+ */
+function promptPartBounds(payload) {
+  const obj = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}
+  const nested = obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error) ? obj.error : {}
+  for (const src of [obj, nested]) {
+    if (Number.isSafeInteger(src.limit) && Number.isSafeInteger(src.actual)) {
+      return { limit: src.limit, actual: src.actual }
+    }
+  }
+  return null
+}
+
+/**
  * Map a CRAGGemini kernel JSON error response identically to
  * `scripts/gemini_host_native.py::_map_worker_error`.
  */
@@ -860,6 +889,10 @@ export function mapCragWorkerError(httpStatus, payload) {
     if (typeof extracted.retryable === 'boolean') err.retryable = extracted.retryable
     if (typeof extracted.failoverable === 'boolean') err.failoverable = extracted.failoverable
     if (code === 'bridge_disconnected' && upstream == null) err.bridgeDisconnected = true
+    if (code === 'prompt_part_too_long') {
+      const bounds = promptPartBounds(obj)
+      if (bounds) err.details = { reason: 'prompt_part_too_long', ...bounds }
+    }
     return err
   }
   const markNonRetryableRequestError = (err) => {

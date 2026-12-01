@@ -63,6 +63,24 @@ function makeMockGeminiRuntime() {
   }
 }
 
+test('Gemini quota decisions preserve model cooldown and distinguish account-wide quota', () => {
+  const now = 1_700_000_000_000
+  for (const [message, scope, stateEffect] of [
+    ['model quota exhausted', 'model', 'cooldown_model'],
+    ['subscription quota exhausted', 'account', 'cooldown_account'],
+  ]) {
+    const policy = classifyGeminiFailure(
+      { code: 'gemini_quota_exhausted', upstreamStatus: 429, message, retryAfterMs: 90_000 },
+      { now, model: 'gemini-4-neon' },
+    )
+    assert.equal(policy.scope, scope)
+    assert.equal(policy.decision.scope, scope)
+    assert.equal(policy.decision.stateEffect, stateEffect)
+    assert.equal(policy.decision.cooldownUntilMs, now + 90_000)
+    assert.equal(policy.decision.action, 'next_unit')
+  }
+})
+
 function sseResponse(chunks, { statusCode = 200, contentType = 'text/event-stream', headers = {} } = {}) {
   return {
     statusCode,
@@ -1138,6 +1156,22 @@ test('Step 2 guard: closed §4 error dictionary, generic 400/413/422 zero-circui
     assert.equal(m.failoverable, false, valCode)
   }
 
+  // `prompt_part_too_long` keeps its byte bounds as `details` (nested protocol envelope), but only for that code
+  // and only for a safe-integer pair; a nested `error.limit/actual` must not leak onto other validation codes.
+  const bounded = mapCragWorkerError(400, {
+    error: { code: 'prompt_part_too_long', message: 'too long', limit: 190000, actual: 196215 },
+  })
+  assert.deepEqual(bounded.details, { reason: 'prompt_part_too_long', limit: 190000, actual: 196215 })
+  assert.equal(bounded.workerCode, 'prompt_part_too_long')
+  for (const [code, extra] of [
+    ['invalid_messages', { limit: 190000, actual: 196215 }],
+    ['prompt_part_too_long', { limit: 190000 }],
+    ['prompt_part_too_long', { limit: 190000, actual: Number.MAX_SAFE_INTEGER + 2 }],
+  ]) {
+    const m = mapCragWorkerError(400, { code, message: 'bad', ...extra })
+    assert.equal(m.details, undefined, `${code} ${JSON.stringify(extra)}`)
+  }
+
   // Generic unmapped 400 / 413 / 422 must map to gemini_invalid_request, NEVER gemini_inference_failed
   const unk400 = mapCragWorkerError(400, { code: 'future_unmapped_400', message: 'unknown 400' })
   assert.equal(unk400.code, 'gemini_invalid_request')
@@ -1698,7 +1732,7 @@ test('Phase B routes parity: observeGeminiError feeds 429 content_rejected to re
   const resRefusal = await call({ text: 'blocked content prompt' })
   assert.equal(resRefusal.status, 429)
   assert.equal(remembered.length, 1, '429 content_rejected must persist refusal fingerprint via observeUpstreamRisk')
-  assert.equal(logs.at(-1).risk_upstream_reason, 'upstream:usage_policy')
+  assert.equal(logs.at(-1).risk_upstream_reason, 'upstream:api_error_refusal')
   assert.equal(logs.at(-1).error_details?.risk_bucket, 'policy')
   assert.notEqual(logs.at(-1).audit_upstream_400, true, '429 content_rejected must not trigger upstream 400 path')
 
