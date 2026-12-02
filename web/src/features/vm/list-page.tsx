@@ -7,6 +7,7 @@ import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
   CheckSquare,
+  Hash,
   LayoutGrid,
   List,
   RefreshCw,
@@ -46,7 +47,6 @@ import {
   GEMINI_INVENTORY_KEY,
   geminiResource,
 } from '@/features/import/gemini-operations'
-import { usageQueryOptions } from '@/features/overview/queries'
 import { buildNodePoolsIndex } from '@/features/pools/node-pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
@@ -93,8 +93,10 @@ import {
 import { resetNotice } from './reset-start-copy'
 
 const SORT_CHIPS = [
+  ['slot', '编号顺序'],
   ['status', '状态'],
-  ['name', '名称'],
+  ['name', '邮箱 / 名称'],
+  ['expiry', '订阅到期'],
   ['remain', '5H 剩余'],
   ['today', '今日花费 · 北京时间'],
   ['cost7', '7 天窗口费用'],
@@ -111,8 +113,19 @@ const SIZES: [RackSize, string, string][] = [
 const LS_VIEW = 'vm-list-view'
 const LS_SIZE = 'vm-rack-size'
 const LS_ZOOM = 'vm-list-zoom'
+export const SHOW_SLOT_CODE_STORAGE_KEY = 'kin.vm.show-slot-code'
 const ZOOM_MIN = 100
 const ZOOM_MAX = 200
+
+function readBoolPref(key: string, fallback: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw == null) return fallback
+    return raw !== '0'
+  } catch {
+    return fallback
+  }
+}
 
 function readZoom(): number {
   try {
@@ -157,10 +170,6 @@ export function VmListPage() {
     retry: false,
   })
   usePoolSeatStream()
-  const usage = useQuery({
-    ...usageQueryOptions(5000),
-    enabled: me.data?.role !== 'user',
-  })
   const qc = useQueryClient()
   const [q, setQ] = useState('')
   const [filter, setFilter] = useState<VmZoneFilter>('all')
@@ -174,6 +183,13 @@ export function VmListPage() {
     readPref(LS_SIZE, ['s', 'm', 'l'] as const, 'l')
   )
   const [zoom, setZoomState] = useState(readZoom)
+  const [showSlotCode, setShowSlotCodeState] = useState(() =>
+    readBoolPref(SHOW_SLOT_CODE_STORAGE_KEY, true)
+  )
+  const setShowSlotCode = (next: boolean) => {
+    setShowSlotCodeState(next)
+    writePref(SHOW_SLOT_CODE_STORAGE_KEY, next ? '1' : '0')
+  }
   const setView = (next: 'grid' | 'list') => {
     setViewState(next)
     writePref(LS_VIEW, next)
@@ -191,7 +207,7 @@ export function VmListPage() {
       // 写不进去只影响下次打开。
     }
   }
-  const [sort, setSort] = useState<VmSortKey>('status')
+  const [sort, setSort] = useState<VmSortKey>('slot')
   const [dir, setDir] = useState<'asc' | 'desc'>('asc')
   const [resetTarget, setResetTarget] = useState<Vm | null>(null)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
@@ -212,7 +228,6 @@ export function VmListPage() {
     try {
       const fresh = await fetchFreshVmsList()
       qc.setQueryData(vmsListQueryOptions().queryKey, fresh)
-      void qc.invalidateQueries({ queryKey: usageQueryOptions().queryKey })
       if (isAdmin) {
         void qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
       }
@@ -280,7 +295,23 @@ export function VmListPage() {
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  const vms: Vm[] = vmsQ.data?.items || []
+  // `stampVmBilling` 写入了今日/5h/7d/累计计费字段但未单独回传 `today_output_tokens`，
+  // 直接由 `today_tokens` 扣除输入与缓存反推，免去每 5s 冗余轮询 `/api/panel/usage`。
+  const vms: Vm[] = useMemo(
+    () =>
+      (vmsQ.data?.items || []).map((vm) => {
+        if (vm.today_output_tokens != null || vm.today_tokens == null) return vm
+        const derivedOut = Math.max(
+          0,
+          Number(vm.today_tokens) -
+            Number(vm.today_input_tokens || 0) -
+            Number(vm.today_cache_read_tokens || 0) -
+            Number(vm.today_cache_creation_tokens || 0)
+        )
+        return { ...vm, today_output_tokens: derivedOut }
+      }),
+    [vmsQ.data?.items]
+  )
   const geminiInventory = isAdmin ? gemini.data : undefined
   const geminiNeedsMaintenance =
     gemini.isError ||
@@ -306,7 +337,6 @@ export function VmListPage() {
       })
     : rawSlots
   const poolQueue = vmsQ.data?.pool_queue
-  const accounts = usage.data?.accounts
   const canCreate =
     me.data?.role === 'admin' ||
     (me.data?.role === 'user' && (me.data.vm_create_quota || 0) > 0)
@@ -319,12 +349,7 @@ export function VmListPage() {
     matchesSupplierFilter(vm, supplierFilter)
   )
   const scoped = filterVms(supplierScoped, '', 'all', kind)
-  const list = sortVms(
-    filterVms(supplierScoped, q, filter, kind),
-    sort,
-    dir,
-    accounts
-  )
+  const list = sortVms(filterVms(supplierScoped, q, filter, kind), sort, dir)
   const slotById = useMemo(
     () => new Map(slots.map((vm) => [vm.id, vm])),
     [slots]
@@ -457,7 +482,6 @@ export function VmListPage() {
         <FleetPulse
           className='mb-3'
           vms={scoped}
-          accounts={accounts}
           filter={filter}
           onFilter={setFilter}
         />
@@ -477,7 +501,7 @@ export function VmListPage() {
             data-1p-ignore
             data-lpignore='true'
             data-bwignore
-            placeholder='搜索名称 / 邮箱 / 供应商 / 代理'
+            placeholder='搜索编号 / 邮箱 / 名称 / 供应商 / 代理'
             value={q}
             onChange={(e) => setQ(e.target.value)}
           />
@@ -507,12 +531,36 @@ export function VmListPage() {
                 <Separator orientation='vertical' className='mx-0.5 h-5' />
               </>
             ) : null}
+            <Button
+              type='button'
+              size='sm'
+              variant={showSlotCode ? 'default' : 'outline'}
+              aria-pressed={showSlotCode}
+              title={
+                showSlotCode
+                  ? '已显示槽位编号（如 vm-a-01 / g-01），点击隐藏'
+                  : '已隐藏槽位编号，点击显示'
+              }
+              className='gap-1.5'
+              onClick={() => setShowSlotCode(!showSlotCode)}
+            >
+              <Hash className='size-3.5' />
+              槽位编号
+            </Button>
+            <Separator orientation='vertical' className='mx-0.5 h-5' />
             <span className='text-xs text-muted-foreground'>排序</span>
             <Select
               value={sort}
               onValueChange={(next) => {
                 setSort(next as VmSortKey)
-                setDir(next === 'name' ? 'asc' : 'desc')
+                setDir(
+                  next === 'slot' ||
+                    next === 'name' ||
+                    next === 'status' ||
+                    next === 'expiry'
+                    ? 'asc'
+                    : 'desc'
+                )
               }}
             >
               <SelectTrigger size='sm' className='w-28' aria-label='排序字段'>
@@ -646,7 +694,6 @@ export function VmListPage() {
         ) : null}
         <VmActionsProvider
           slots={slots}
-          accounts={accounts}
           onReset={
             perms.admin
               ? (vm) => {
@@ -669,17 +716,17 @@ export function VmListPage() {
             view === 'grid' ? (
               <VmRack
                 vms={list}
-                accounts={accounts}
                 filter={filter}
                 size={size}
+                showSlotCode={showSlotCode}
                 selection={batchSelection}
                 onCreate={canCreate ? () => setCreateOpen(true) : undefined}
               />
             ) : (
               <VmTable
                 vms={list}
-                accounts={accounts}
                 zoom={zoom}
+                showSlotCode={showSlotCode}
                 selection={batchSelection}
               />
             )
@@ -705,7 +752,11 @@ export function VmListPage() {
           resetTarget ? (
             <>
               <p className='flex min-w-0 items-center gap-1.5'>
-                <SlotIdentity vm={resetTarget} compact />
+                <SlotIdentity
+                  vm={resetTarget}
+                  compact
+                  showSlotCode={showSlotCode}
+                />
                 <span className='shrink-0 text-muted-foreground'>
                   · {resetTarget.id}
                 </span>
@@ -780,7 +831,11 @@ export function VmListPage() {
           deleteTarget ? (
             <>
               <p className='flex min-w-0 items-center gap-1.5'>
-                <SlotIdentity vm={deleteTarget} compact />
+                <SlotIdentity
+                  vm={deleteTarget}
+                  compact
+                  showSlotCode={showSlotCode}
+                />
                 <span className='shrink-0 text-muted-foreground'>
                   · {deleteTarget.id}
                 </span>

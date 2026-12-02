@@ -732,7 +732,8 @@ test('Step 4 ANT/CHAT/RESP/GEM table-driven canonicalization & fail-closed 400 a
     assert.match(serialized, /<system-reminder>/)
   }
 
-  // Exact 190,000B passes, 190,001B fails with details.reason === 'prompt_part_too_long'
+  // Default `truncate` policy allows 190,000B & 190,001B (delegated to CRAGGemini layered truncation)
+  // while keeping the 4 MiB OOM cap; explicit `reject` policy still enforces exact 190,000B.
   const exact190k = {
     model: 'gemini-4-neon',
     max_tokens: 64,
@@ -745,10 +746,25 @@ test('Step 4 ANT/CHAT/RESP/GEM table-driven canonicalization & fail-closed 400 a
     max_tokens: 64,
     messages: [{ role: 'user', content: 'a'.repeat(190_001) }],
   }
+  assert.doesNotThrow(() =>
+    validateAntigravityTargetAdmission('anthropic', over190k, { ir: parseInboundToGemini('anthropic', over190k) }),
+  )
   assert.throws(
     () =>
-      validateAntigravityTargetAdmission('anthropic', over190k, { ir: parseInboundToGemini('anthropic', over190k) }),
+      validateAntigravityTargetAdmission('anthropic', over190k, {
+        ir: parseInboundToGemini('anthropic', over190k),
+        routingOverrides: { prompt_overflow_policy: 'reject' },
+      }),
     (err) => err.status === 400 && err.details?.reason === 'prompt_part_too_long' && err.details?.limit === 190_000,
+  )
+  const over4m = {
+    model: 'gemini-4-neon',
+    max_tokens: 64,
+    messages: [{ role: 'user', content: 'a'.repeat(4 * 1024 * 1024 + 1) }],
+  }
+  assert.throws(
+    () => validateAntigravityTargetAdmission('anthropic', over4m, { ir: parseInboundToGemini('anthropic', over4m) }),
+    (err) => err.status === 400 && err.details?.reason === 'prompt_part_too_long' && err.details?.limit === 4_194_304,
   )
 
   // Table-driven 400 rejection cases across all 4 protocols
@@ -1384,7 +1400,7 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
   const rPtFb = await send('/v1/messages', pToolBody)
   assert.equal(rPtFb.json().content.filter((b) => b.type === 'tool_use').length, 1)
 
-  // P-08: /v1/responses multi-turn previous_response_id (same account 200 -> account switch delta 404 -> full history 200 + _r1)
+  // P-08: /v1/responses multi-turn previous_response_id (same account 200 -> account switch delta 404 -> full history 200 + fresh uncorrelated cs_<24hex>)
   udsScenario = 'default'
   useDirect = true
   forceAccountB = false
@@ -1428,8 +1444,13 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
     ],
   })
   assert.equal(rTurn3Full.status, 200)
-  assert.equal(udsRequests[udsRequests.length - 1].headers['x-craggemini-conversation-id'], `${baseConvId}_r1`)
-  assert.equal(udsRequests[udsRequests.length - 1].headers['x-craggemini-session-reset'], '1')
+  const turn3Uds = udsRequests[udsRequests.length - 1]
+  const turn3ConvId = turn3Uds.headers['x-craggemini-conversation-id']
+  assert.match(turn3ConvId, /^cs_[a-f0-9]{24}$/)
+  assert.notEqual(turn3ConvId, baseConvId)
+  assert.equal(turn3ConvId.startsWith(baseConvId), false)
+  assert.equal(turn3Uds.headers['x-craggemini-session-reset'], '1')
+  assert.equal(turn3Uds.body?.previous_response_id, undefined)
 })
 
 test('Antigravity cache metadata removal preserves opaque schemas, arguments and tool results', async () => {

@@ -19,6 +19,7 @@ import { normalizeV2ProxyUrl } from './codex-auth-v2-client.mjs'
 import { OPENAI_OIDC_ISSUER, verifyOpenAiIdToken } from './openai-id-token-verify.mjs'
 
 export const CODEX_OAUTH_SESSION_TTL_MS = 10 * 60 * 1000
+export const MAX_CODEX_OAUTH_SESSIONS = 1000
 const SURFACE_STABLE_ID_DOMAIN = Buffer.from('openai/codex-desktop/surface-stable-id/v1\0')
 const MAX_CALLBACK_URL_LENGTH = 16_384
 
@@ -120,6 +121,11 @@ export function generateCodexAuthUrl({ vmId, proxyUrl, installationId } = {}) {
   const sessionId = crypto.randomBytes(16).toString('hex')
   const createdAt = Date.now()
   const install = String(installationId || crypto.randomUUID())
+  while (sessions.size >= MAX_CODEX_OAUTH_SESSIONS) {
+    const oldest = sessions.keys().next().value
+    if (oldest === undefined) break
+    sessions.delete(oldest)
+  }
   sessions.set(sessionId, {
     state,
     codeVerifier,

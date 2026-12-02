@@ -284,6 +284,10 @@ export function createUsageProbeMonitor(opts = {}) {
     inflight = (async () => {
       const started = nowFn()
       const targets = listTargets()
+      const targetIds = new Set(targets.map((vm) => vm.id))
+      for (const [id, entry] of backoff) {
+        if (!targetIds.has(id) && (!entry || entry.until <= started)) backoff.delete(id)
+      }
       const items = []
       const due = []
       const staleMs = config.stale_sec * 1000
@@ -292,13 +296,17 @@ export function createUsageProbeMonitor(opts = {}) {
         if (typeof opts.reconcile === 'function') {
           try {
             opts.reconcile(vm, account)
-          } catch {}
+          } catch (err) {
+            opts.logger?.warn?.(`[usage-probe] reconcile failed for ${vm.id}: ${err?.message || err}`)
+          }
         }
         let active = false
         if (typeof opts.isActive === 'function') {
           try {
             active = !!opts.isActive(vm, account)
-          } catch {}
+          } catch (err) {
+            opts.logger?.warn?.(`[usage-probe] isActive failed for ${vm.id}: ${err?.message || err}`)
+          }
         }
         const decision = isUsageProbeDue(account || {}, { now: nowFn(), staleMs, active })
         if (!decision.due || typeof opts.probeOne !== 'function') {

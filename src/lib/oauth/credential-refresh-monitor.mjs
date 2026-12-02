@@ -150,12 +150,38 @@ export function createCredentialRefreshMonitor(opts = {}) {
         await mapPool(due, config.concurrency, async (vm) => {
           try {
             const result = await opts.refreshOne(vm, config)
+            const refreshClass = result?.refresh_class || (result?.ok ? 'already_fresh' : 'failed')
             items.push({
               vm_id: vm.id,
               schedulable: vm.schedulable !== false,
               ok: !!result?.ok,
-              refresh_class: result?.refresh_class || (result?.ok ? 'already_fresh' : 'failed'),
+              refresh_class: refreshClass,
             })
+            if (opts.lifecycleTracker) {
+              try {
+                if (refreshClass === 'refreshed') {
+                  opts.lifecycleTracker.onCredentialRefresh?.({
+                    slotId: vm.id,
+                    provider: 'anthropic',
+                    ok: true,
+                  })
+                } else if (!result?.ok) {
+                  opts.lifecycleTracker.onCredentialRefresh?.({
+                    slotId: vm.id,
+                    provider: 'anthropic',
+                    ok: false,
+                  })
+                  if (refreshClass === 'fatal') {
+                    opts.lifecycleTracker.onCredentialEnded?.({
+                      slotId: vm.id,
+                      provider: 'anthropic',
+                      status: 'revoked',
+                      reason: result?.error_code || result?.error?.code || 'oauth_revoked',
+                    })
+                  }
+                }
+              } catch {}
+            }
           } catch (error) {
             items.push({
               vm_id: vm.id,
@@ -164,6 +190,13 @@ export function createCredentialRefreshMonitor(opts = {}) {
               refresh_class: 'retryable',
               error: String(error?.message || error).slice(0, 200),
             })
+            try {
+              opts.lifecycleTracker?.onCredentialRefresh?.({
+                slotId: vm.id,
+                provider: 'anthropic',
+                ok: false,
+              })
+            } catch {}
           }
         })
       }

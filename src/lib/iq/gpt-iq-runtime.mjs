@@ -16,7 +16,6 @@ import { emitPanelVmLive } from '../admin/panel-live-events.mjs'
 import { expiresAtToMs } from '../oauth/oauth-credentials.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
-import { openAIAccountHold } from '../pool/openai-account-runtime.mjs'
 import { extractCodexWindows, extraToCodexSnapshot } from '../protocol/codex-usage.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
@@ -140,7 +139,7 @@ export function createGptIqRuntime({
   settings = () => new SettingsRepo(),
   lookupVm = (id) => getVm(projectRoot, id),
   listAllVms = () => listVms(projectRoot),
-  getHold = (id, t) => openAIAccountHold(id, t),
+  getHold = () => null,
   markSlotUnschedulable = (id, reason, detail) => markUnschedulable(projectRoot, id, reason, detail),
   clearSlotUnschedulable = (id, opts) => clearUnschedulable(projectRoot, id, opts),
   createTest = (args) => createManxueTest(args),

@@ -1,10 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  MAX_CODEX_OAUTH_SESSIONS,
   cancelCodexV2AuthSession,
   consumeCodexV2Callback,
   createCodexV2AuthSession,
   deriveCodexSurfaceStableId,
+  exchangeCodexAuthCode,
   generateCodexAuthUrl,
   parseCodexOAuthCallback,
   resetCodexAuthUrlSessions,
@@ -194,4 +196,18 @@ test('Callback v2 session enforces single-use atomic consumption, egress drift c
     exchange: async () => assert.fail('must not reuse code after unknown outcome'),
   })
   assert.equal(reuse.ok, false)
+})
+
+test('generateCodexAuthUrl bounds pending sessions by evicting oldest at MAX_CODEX_OAUTH_SESSIONS', async () => {
+  resetCodexAuthUrlSessions()
+  const first = generateCodexAuthUrl({ vmId: 'vm-codex-01', proxyUrl: '' })
+  let last = first
+  for (let i = 0; i < MAX_CODEX_OAUTH_SESSIONS; i++) {
+    last = generateCodexAuthUrl({ vmId: 'vm-codex-01', proxyUrl: '' })
+  }
+  await assert.rejects(() => exchangeCodexAuthCode({ sessionId: first.session_id, code: 'abc' }), {
+    code: 'session_expired',
+  })
+  await assert.rejects(() => exchangeCodexAuthCode({ sessionId: last.session_id, code: '' }), { code: 'code_required' })
+  resetCodexAuthUrlSessions()
 })

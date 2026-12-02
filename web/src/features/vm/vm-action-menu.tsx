@@ -5,7 +5,9 @@ import {
   Ban,
   BarChart3,
   Brain,
+  CalendarClock,
   Download,
+  Gauge,
   Globe,
   LifeBuoy,
   Link2,
@@ -34,6 +36,12 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { meQueryOptions } from '@/features/auth/queries'
+import {
+  GEMINI_INVENTORY_KEY,
+  probeGeminiEnvironmentUsage,
+  syncGeminiEnvironment,
+  unwrapGeminiEnvironment,
+} from '@/features/import/gemini-operations'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
 import { vmsListQueryOptions } from '@/features/vm/queries'
@@ -76,6 +84,19 @@ export function VmActionMenu({
     },
     onError: (err: Error) => toast.error(err.message),
   })
+  const usageProbe = useMutation({
+    mutationFn: (target: Vm) => probeGeminiEnvironmentUsage(target.id),
+    onSuccess: async (payload, target) => {
+      const updated = unwrapGeminiEnvironment(payload)
+      if (updated) {
+        await syncGeminiEnvironment(qc, updated)
+      } else {
+        await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+      }
+      toast.success(`已通过 agy /usage 更新额度 ${target.name || target.id}`)
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
   const blocked = refreshBlockedReason(vm)
   const restricted = restrictionTitle(vm)
   const restrictedHint =
@@ -88,6 +109,10 @@ export function VmActionMenu({
   const perms = useVmPerms()
   if (vm.gemini) {
     const env = vm.gemini
+    const canUsage =
+      env.auth_method === 'oauth' &&
+      env.auth_state === 'authorized' &&
+      env.proxy_ready !== false
     const canRefresh =
       (env.auth_state === 'authorized' ||
         env.auth_state === 'reauth_required') &&
@@ -133,6 +158,13 @@ export function VmActionMenu({
           ) : null}
           <DropdownMenuSeparator />
           <DropdownMenuItem
+            disabled={!canUsage || usageProbe.isPending}
+            onSelect={() => usageProbe.mutate(vm)}
+          >
+            <Gauge />
+            探测额度 (agy /usage)
+          </DropdownMenuItem>
+          <DropdownMenuItem
             disabled={!canRefresh || actions.refreshingId === vm.id}
             onSelect={() => actions.refreshToken(vm)}
           >
@@ -161,6 +193,14 @@ export function VmActionMenu({
             <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
               <Tag />
               标记供应商
+            </DropdownMenuItem>
+          ) : null}
+          {admin && actions.openSubscriptionExpiry ? (
+            <DropdownMenuItem
+              onSelect={() => actions.openSubscriptionExpiry?.(vm)}
+            >
+              <CalendarClock />
+              设置订阅到期
             </DropdownMenuItem>
           ) : null}
           {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
@@ -281,6 +321,14 @@ export function VmActionMenu({
             <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
               <Tag />
               标记供应商
+            </DropdownMenuItem>
+          ) : null}
+          {admin && actions.openSubscriptionExpiry ? (
+            <DropdownMenuItem
+              onSelect={() => actions.openSubscriptionExpiry?.(vm)}
+            >
+              <CalendarClock />
+              设置订阅到期
             </DropdownMenuItem>
           ) : null}
           {admin && actions.reclaimOwner && canReclaimVm(vm) ? (

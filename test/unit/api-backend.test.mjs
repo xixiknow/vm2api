@@ -12,7 +12,7 @@ import { createFailoverMockSchedulerRuntime, createMockSchedulerRuntime } from '
 function makeMockApiScheduler(pickFn) {
   const runtime = createMockSchedulerRuntime()
   return {
-    pick: pickFn,
+    matchEndpoints: pickFn,
     async acquire(requestedModel, opts = {}) {
       const picked = pickFn(requestedModel, Date.now(), opts)
       if (!picked?.ok) return picked
@@ -174,7 +174,7 @@ test('API HTTP 200 with terminal SSE 429 switches endpoint and reports the termi
       apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
       schedulerRuntime: createMockSchedulerRuntime(),
       apiScheduler: {
-        pick: () => selection('first'),
+        matchEndpoints: () => selection('first'),
         async acquire() {
           return selection('first')
         },
@@ -282,13 +282,11 @@ test('Gemini API declared tool responses expose no rawName in JSON or SSE', asyn
         tools: [{ type: 'function', name: 'known', parameters: { type: 'object', properties: {} } }],
       },
       converters: { writeSSEHeaders: () => {} },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'gemini', protocol: 'gemini', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'gemini-2.5-pro',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'gemini', protocol: 'gemini', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'gemini-2.5-pro',
       },
     })
     assert.equal(result.ok, true)
@@ -338,7 +336,7 @@ test('tenant api-category keys cannot reach platform API endpoints', async () =>
     accountQuota: {},
     apiKeyStore: { acquire: () => ({ ok: true }), release() {}, users: { getById: () => ({ role: 'user' }) } },
     apiScheduler: {
-      pick: () => {
+      matchEndpoints: () => {
         picked += 1
         return { ok: false }
       },
@@ -926,8 +924,7 @@ for (const previousVm of [null, 'vm-01']) {
     assert.notEqual(sent[0], 'previous-outbound')
     assert.deepEqual(sent, [sent[0], sent[0], sent[0]])
     assert.deepEqual(logged, [sent[0], sent[0], sent[0]])
-    assert.equal(sticky.resolve(key).sessionId, sent[0])
-    assert.equal(sticky.resolve(key).vmId, vm.id)
+    if (!previousVm) assert.equal(sticky.resolve(key), null)
   })
 }
 
@@ -1408,28 +1405,23 @@ test('explicit body device_id is the fallback when metadata has no device', asyn
   }
 })
 
-test('legacy API-key-scoped session row migrates lazily at the protocol entry', async () => {
+test('trusted session id derives canonical key across API keys without mutating legacy StickyRouter', async () => {
   const { dir, router } = realStickyRouter()
   try {
     const apiKeyRecord = { id: 'key-old', group_id: 1 }
     const legacyKey = 'p:anthropic:kkey-old:sess-legacy'
     router.bind(legacyKey, { accountId: 'acc-legacy', vmId: 'vm-legacy', sessionId: 'out-legacy', slotIndex: 1 })
-    router.bind('p:anthropic:kkey-old:unrelated', { accountId: 'acc-x', vmId: 'vm-x' })
     const opts = await captureRunOpts({
       body: sessionBody({ device_id: 'dev-legacy', session_id: 'sess-legacy' }),
       stickyRouter: router,
       apiKeyRecord,
     })
     assert.equal(opts.stickyKey, 'sess:sess-legacy')
-    assert.deepEqual(opts.stickyKeys, ['sess:sess-legacy', legacyKey])
-    const hit = router.resolve('sess:sess-legacy')
-    assert.equal(hit.vmId, 'vm-legacy')
-    assert.equal(hit.accountId, 'acc-legacy')
-    assert.equal(router.resolve('dev2:dev-legacy').vmId, 'vm-legacy')
+    assert.deepEqual(opts.stickyKeys, ['sess:sess-legacy'])
+    assert.equal(router.resolve('sess:sess-legacy'), null)
     assert.equal(router.resolve(legacyKey).vmId, 'vm-legacy')
-    assert.equal(router.resolve('p:anthropic:kkey-old:unrelated').vmId, 'vm-x')
 
-    // A different API key now reaches the same session binding.
+    // A different API key reaches the same canonical session key without JS sticky migration.
     const other = await captureRunOpts({
       body: sessionBody({ device_id: 'dev-legacy', session_id: 'sess-legacy' }),
       stickyRouter: router,
@@ -1442,10 +1434,9 @@ test('legacy API-key-scoped session row migrates lazily at the protocol entry', 
   }
 })
 
-test('parent and child family key is shared across API keys and inherits a live legacy family', async () => {
+test('parent and child family key is shared canonically across API keys with Rust owning affinity', async () => {
   const { dir, router } = realStickyRouter()
   try {
-    router.bind('p:anthropic:kkey-p:family:parent-sess', { accountId: 'acc-fam', vmId: 'vm-fam' })
     const parent = await captureRunOpts({
       body: sessionBody({ device_id: 'dev-fam', session_id: 'parent-sess' }),
       stickyRouter: router,
@@ -1458,8 +1449,8 @@ test('parent and child family key is shared across API keys and inherits a live 
     })
     assert.equal(parent.familyKey, 'family2:parent-sess')
     assert.equal(child.familyKey, parent.familyKey)
-    assert.equal(parent.familyVmId, 'vm-fam')
-    assert.equal(child.familyVmId, 'vm-fam')
+    assert.equal(parent.familyVmId, null)
+    assert.equal(child.familyVmId, null)
     assert.notEqual(child.stickyKey, parent.stickyKey)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
@@ -1472,8 +1463,6 @@ test('Claude Code sub-agent hops run as child sessions of the main session', asy
     const apiKeyRecord = { id: 'key-cc', group_id: 1 }
     const body = sessionBody({ device_id: 'dev-cc', session_id: 'main-sess' })
     const main = await captureRunOpts({ body, stickyRouter: router, apiKeyRecord })
-    router.bind(main.stickyKey, { accountId: 'acc-cc', vmId: 'vm-cc', slotIndex: 0 })
-    router.bind(main.familyKey, { accountId: 'acc-cc', vmId: 'vm-cc' })
     const agentHop = (agentId, parentAgentId) =>
       captureRunOpts({
         body,
@@ -1502,7 +1491,7 @@ test('Claude Code sub-agent hops run as child sessions of the main session', asy
     for (const child of [a, b, nested]) {
       assert.match(child.stickyKey, /^sess:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
       assert.equal(child.familyKey, 'family2:main-sess')
-      assert.equal(child.familyVmId, 'vm-cc')
+      assert.equal(child.familyVmId, null)
       assert.equal(child.deviceKey, main.deviceKey)
     }
   } finally {
@@ -1550,6 +1539,63 @@ test('one-shot test call skips the session seat but keeps its sticky key', async
       stickyRouter: router,
     })
     assert.equal(turn.skipSessionSeat, false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('session side-call skips the session seat while real follow-up turns keep it', async () => {
+  const { dir, router } = realStickyRouter()
+  const ccSystem = [
+    { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
+    { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+  ]
+  try {
+    // Production shape (#2541): CC preamble + single short user turn + no tools
+    // + no tool_result, fired on the main thread while the previous turn is
+    // still generating. Text sits between the one-shot probe cap (64) and the
+    // side-call cap (200) so ONLY the new isSessionSideCall branch matches it.
+    const side = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-side', session_id: 'sess-side' },
+        {
+          max_tokens: 64,
+          system: ccSystem,
+          messages: [{ role: 'user', content: 'Generate a concise but descriptive title for the current work session' }],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(side.skipSessionSeat, true)
+    // A real follow-up turn carries the tool_result of the previous turn and
+    // must never be misjudged as a side-call.
+    const turn = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-side', session_id: 'sess-side' },
+        {
+          system: ccSystem,
+          messages: [
+            { role: 'user', content: 'run it' },
+            {
+              role: 'user',
+              content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }],
+            },
+          ],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(turn.skipSessionSeat, false)
+    // A plain single-turn user message without the CC preamble keeps the seat
+    // (short enough to dodge isShortProbeRequest, too long for a side-call).
+    const person = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-side', session_id: 'sess-side' },
+        { max_tokens: 64, messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }] },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(person.skipSessionSeat, false)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -1609,13 +1655,11 @@ test('Responses API backend keeps parallel done-only tools in one stream state',
           res.headersSent = true
         },
       },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'gpt-5.4',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'gpt-5.4',
       },
     })
     assert.equal(result.ok, true)
@@ -1662,13 +1706,11 @@ test('API Anthropic non-stream rejects message_start without message_stop', asyn
       convertedBody: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
       inbound: {},
       converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'claude-haiku-4-5',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'claude-haiku-4-5',
       },
     })
     assert.equal(result.ok, false)
@@ -1718,13 +1760,11 @@ test('API Anthropic non-stream rejects stop_reason and text without message_stop
       convertedBody: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
       inbound: {},
       converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'claude-haiku-4-5',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'claude-haiku-4-5',
       },
     })
     assert.equal(result.ok, false)
@@ -1760,13 +1800,11 @@ test('API Anthropic non-stream accepts message_stop as terminal', async () => {
       convertedBody: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
       inbound: {},
       converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'claude-haiku-4-5',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'claude-haiku-4-5',
       },
     })
     assert.equal(result.ok, true)
@@ -1884,13 +1922,11 @@ test('Responses API backend returns 502 for conflicting tool arguments when the 
       convertedBody: { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'edit' }] },
       inbound: {},
       converters: { writeSSEHeaders: () => {} },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'gpt-5.4',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'gpt-5.4',
       },
     })
     assert.equal(result.ok, false)
@@ -1954,13 +1990,11 @@ async function runOpenAIResponsesFixture(events) {
           res.headersSent = true
         },
       },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'gpt-5.4',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'gpt-5.4',
       },
     })
     return { result, wire, headersSent: res.headersSent }
@@ -2287,19 +2321,19 @@ unixTest(
                 res.headersSent = true
               },
             },
+            picked: {
+              ok: true,
+              endpoint: {
+                id: 'ep-sse',
+                kind: 'openai',
+                protocol: 'openai',
+                base_url: 'https://fixture.invalid',
+                disable_cooling: disableCooling,
+              },
+              key: { id: 'key-sse', api_key: 'fixture' },
+              upstream_model: 'gpt-5.4',
+            },
             scheduler: {
-              pick: () => ({
-                ok: true,
-                endpoint: {
-                  id: 'ep-sse',
-                  kind: 'openai',
-                  protocol: 'openai',
-                  base_url: 'https://fixture.invalid',
-                  disable_cooling: disableCooling,
-                },
-                key: { id: 'key-sse', api_key: 'fixture' },
-                upstream_model: 'gpt-5.4',
-              }),
               reload() {
                 reloadCount += 1
               },
@@ -2362,13 +2396,11 @@ unixTest('API upstream HTTP error keeps public body sanitized while preserving i
       convertedBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
       inbound: {},
       converters: { writeSSEHeaders: () => {} },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep-auth', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-          key: { id: 'key-auth', api_key: 'fixture' },
-          upstream_model: 'claude-sonnet-4-6',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep-auth', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        key: { id: 'key-auth', api_key: 'fixture' },
+        upstream_model: 'claude-sonnet-4-6',
       },
     })
     assert.equal(result.ok, false)
@@ -2451,7 +2483,7 @@ unixTest(
         nodeKey: `api_endpoint:${idx === 0 ? 'ep-1' : 'ep-2'}`,
       })
       const apiScheduler = {
-        pick: () => selectionFor(0),
+        matchEndpoints: () => selectionFor(0),
         async acquire() {
           return selectionFor(0)
         },
@@ -2579,3 +2611,54 @@ unixTest(
     assert.equal(r403Policy.keys[0].disabled, false)
   },
 )
+
+unixTest('runApiInference preserves cache_creation_input_tokens on Gemini API channels', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-gem-cw-'))
+  const socket = path.join(root, 'run', 'api-kernel.sock')
+  fs.mkdirSync(path.dirname(socket), { recursive: true })
+  const kernel = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          usageMetadata: {
+            promptTokenCount: 400,
+            cachedContentTokenCount: 150,
+            cachedWriteTokens: 85,
+            candidatesTokenCount: 25,
+            totalTokenCount: 510,
+          },
+        })}\n\n`,
+      )
+    })
+  })
+  await new Promise((resolve) => kernel.listen(socket, resolve))
+  try {
+    const result = await runApiInference({
+      cfg: { paths: { data: root } },
+      res: { headersSent: false, write() {} },
+      protocol: 'google.gemini',
+      clientStream: false,
+      deliveryMode: 'verified',
+      inbound: { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      converters: { writeSSEHeaders: () => {} },
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep-gem', kind: 'gemini', protocol: 'gemini', base_url: 'https://fixture.invalid' },
+        key: { id: 'key-gem', api_key: 'fixture' },
+        upstream_model: 'gemini-4-neon',
+      },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.usage?.input_tokens, 250)
+    assert.equal(result.usage?.cache_read_tokens, 150)
+    assert.equal(result.usage?.cache_creation_input_tokens, 85)
+    assert.equal(result.usage?.cache_creation_tokens, 85)
+  } finally {
+    kernel.closeAllConnections()
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

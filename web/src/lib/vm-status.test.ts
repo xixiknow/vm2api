@@ -347,6 +347,28 @@ describe('claudeTier follows OAuth subscription metadata', () => {
     })
   })
 
+  it.each([
+    ['team_program_premium', 'Team Premium'],
+    ['team_premium', 'Team Premium'],
+    ['team_standard', 'Team Standard'],
+    [null, 'Team'],
+  ])('shows the verified seat %s as %s', (seat, label) => {
+    expect(
+      claudeTier(
+        liveVm({
+          subscription_type: 'pro',
+          account_tier: 'pro',
+          account_tier_source: 'profile',
+          verified_subscription: {
+            subscription_type: 'team',
+            rate_limit_tier: 'default_claude_max_5x',
+            seat_tier: seat,
+          },
+        })
+      )
+    ).toMatchObject({ key: 'team', label })
+  })
+
   it('supports team, enterprise and free without guessing from Fable', () => {
     for (const [subscription_type, label] of [
       ['team', 'Team'],
@@ -956,6 +978,42 @@ describe('custom quota window restriction labels (#1744)', () => {
       restriction_reason: 'quota_24h_header',
     } as Vm
     expect(restrictionCopy(slot)).toContain('24h 限制')
+  })
+
+  it('maps daily_session_limit new_session restriction to caution daily_session tone', () => {
+    const resetAt = Date.parse('2026-12-02T00:00:00.000Z')
+    const capped = liveVm({
+      schedule_state: 'restricted',
+      restriction_scope: 'new_session',
+      restriction_reason: 'daily_session_limit',
+      restriction_text: '今日新会话上限',
+      restriction_until: resetAt,
+    })
+    expect(poolStatus(capped)).toMatchObject({
+      key: 'daily_session',
+      text: '今日新会话上限',
+      cls: 'caution',
+    })
+    expect(accountStatus(capped)).toMatchObject({
+      key: 'daily_session',
+      text: '今日新会话上限',
+      cls: 'caution',
+    })
+    expect(restrictionCopy(capped)).toBe('今日新会话上限')
+    expect(scheduleStateLabel(capped)).toBe('受限')
+    expect(fleetGroup(capped)).toBe('restricted')
+
+    const fallbackText = liveVm({
+      schedule_state: 'restricted',
+      restriction_scope: 'new_session',
+      restriction_reason: 'daily_session_limit',
+      availability: undefined,
+    })
+    expect(poolStatus(fallbackText)).toMatchObject({
+      key: 'daily_session',
+      text: '今日新会话上限',
+      cls: 'caution',
+    })
   })
 })
 

@@ -242,12 +242,14 @@ export function SlotListTable({
   vms,
   accounts,
   zoom = 100,
+  showSlotCode = true,
   selection,
 }: {
   vms: Vm[]
   accounts?: UsageAccountRow[]
   /** 列表放大，100–200。100 为原尺寸。 */
   zoom?: number
+  showSlotCode?: boolean
   selection?: VmBatchSelection
 }) {
   const actions = useVmActions()
@@ -380,7 +382,7 @@ export function SlotListTable({
   const someSelected = selectedRowCount > 0 && !allSelected
   return (
     <div className='space-y-2'>
-      <SummaryBar a={total} />
+      <SummaryBar a={total} showSlotCode={showSlotCode} />
       <div className='flex items-center justify-end gap-1.5'>
         <ToggleBtn
           on={grouped}
@@ -646,7 +648,11 @@ export function SlotListTable({
                                   dim && 'opacity-60'
                                 )}
                               >
-                                <AccountCell vm={vm} compact={compact} />
+                                <AccountCell
+                                  vm={vm}
+                                  compact={compact}
+                                  now={now}
+                                />
                               </div>
                             </div>
                             {cols.map((c, i) => {

@@ -44,6 +44,7 @@ import {
   SchedulableSwitch,
   vmSchedulableProps,
 } from '@/features/vm/schedulable-switch'
+import { SubscriptionExpiryBadge } from '@/features/vm/subscription-expiry-badge'
 import { riskFg, RISK_SOLID, riskLevel } from '@/features/vm/usage-meter'
 import { PlatformMark } from '@/features/vm/vm-account-identity'
 import { useVmActions } from '@/features/vm/vm-actions-context'
@@ -94,7 +95,15 @@ function joinWithSep(parts: ReactNode[]): ReactNode[] {
 
 /* ───────────────────────── 账号 ───────────────────────── */
 
-export function AccountCell({ vm, compact }: { vm: Vm; compact: boolean }) {
+export function AccountCell({
+  vm,
+  compact,
+  now,
+}: {
+  vm: Vm
+  compact: boolean
+  now?: number
+}) {
   const me = useQuery(meQueryOptions())
   const actions = useVmActions()
   const isAfoMode =
@@ -171,6 +180,16 @@ export function AccountCell({ vm, compact }: { vm: Vm; compact: boolean }) {
           </span>
         ) : null}
         <GeminiMockBadge vm={vm} compact />
+        <SubscriptionExpiryBadge
+          vm={vm}
+          now={now}
+          compact
+          onClick={
+            actions.openSubscriptionExpiry
+              ? () => actions.openSubscriptionExpiry?.(vm)
+              : undefined
+          }
+        />
         {compact && proxyDanger ? (
           // 有票没代理会 fail closed，单行模式也得看得见。
           <ProxyChip vm={vm} compact className='shrink-0' />

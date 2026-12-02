@@ -14,7 +14,6 @@ import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { emitPanelVmLive } from '../admin/panel-live-events.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
-import { clearOpenAIAccountHold, openAIAccountHold, wakeOpenAIWaiter } from '../pool/openai-account-runtime.mjs'
 import { normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
@@ -104,9 +103,10 @@ export function createAutoResetRuntime({
   listAllVms = () => listVms(projectRoot),
   queryQuota = (args) => queryOpenaiQuota(args),
   resetQuota = (args) => resetOpenaiQuota(args),
-  getHold = (id, t) => openAIAccountHold(id, t),
-  clearHold = (id) => clearOpenAIAccountHold(id),
-  wakeWaiter = (id) => wakeOpenAIWaiter(id),
+  getHold = () => null,
+  clearHold = () => {},
+  wakeWaiter = () => {},
+  unrestNode = () => {},
   tickMs = 60_000,
   nudgeDebounceMs = NUDGE_DEBOUNCE_MS,
   maxPerTick = 5,
@@ -251,6 +251,9 @@ export function createAutoResetRuntime({
         }
         try {
           wakeWaiter(vmId)
+        } catch {}
+        try {
+          unrestNode(vmId)
         } catch {}
         const event = {
           vm_id: vmId,

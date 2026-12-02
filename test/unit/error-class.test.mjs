@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import {
+  SLA_OK_ERROR_CODES,
   classifyRequestError,
   collectErrors,
   enrichLogRow,
@@ -62,6 +63,9 @@ test('classifyRequestError maps known codes and statuses', () => {
   assert.equal(classifyRequestError({ status: 503, error_code: 'kernel_unavailable' }).error_class, 'other')
   assert.equal(classifyRequestError({ status: 529, error_code: 'pool_overload_cooldown' }).error_class, 'overloaded')
   assert.equal(classifyRequestError({ status: 429, error_code: 'pool_rate_limited' }).error_class, 'rate_limit')
+  assert.equal(classifyRequestError({ status: 429, error_code: 'daily_session_limit' }).error_class, 'rate_limit')
+  assert.equal(classifyRequestError({ status: 503, error_code: 'daily_session_limit' }).error_class, 'rate_limit')
+  assert.equal(SLA_OK_ERROR_CODES.has('daily_session_limit'), true)
   assert.equal(classifyRequestError({ status: 403, error_message: 'Just a moment Cloudflare' }).error_class, 'proxy')
   assert.equal(
     classifyRequestError({
@@ -246,6 +250,73 @@ test('collectErrors groups by class and code', () => {
   assert.equal(bag.by_code[0].error_code, 'server_overloaded')
   assert.equal(bag.recent.length, 3)
   assert.equal(enrichLogRow({ status: 503, error_code: 'server_overloaded' }).error_label, '过载排队')
+})
+
+test('mapProtocolClientError preserves daily_session_limit as HTTP 429 without upstream_* details', () => {
+  const { mapProtocolClientError } = createHandleProtocol({
+    json() {},
+    writeSSEHeaders() {},
+    readBody: async () => ({}),
+    requireAuth: () => true,
+    cfg: { rewrite: { enabled: false }, intercept: { rules: [] }, distill: { enabled: false }, limits: {}, paths: {} },
+    requestLog: {},
+    stickyRouter: {},
+    accountQuota: {},
+    apiKeyStore: {},
+    apiScheduler: {},
+    apiEndpointStore: {},
+    failoverRunner: {},
+    stats: { errors: 0, requests: 0, by_route: {} },
+    routingConfig: {},
+  })
+  const msg = 'Anthropic accounts have reached their daily new session limit; resets at 2026-12-02T00:00:00.000Z'
+  const failoverResult = {
+    ok: false,
+    status: 429,
+    retryAfterSec: 3600,
+    via: 'rust-scheduler',
+    body: {
+      type: 'error',
+      error: {
+        type: 'rate_limit_error',
+        code: 'daily_session_limit',
+        message: msg,
+      },
+    },
+  }
+  for (const strictPassthrough of [false, true]) {
+    const logBag = {}
+    const mapped = mapProtocolClientError(failoverResult, logBag, 'upstream_error', { strictPassthrough })
+    assert.equal(mapped.status, 429)
+    assert.equal(mapped.retryAfterSec, 3600)
+    assert.deepEqual(mapped.body, {
+      type: 'error',
+      error: {
+        type: 'rate_limit_error',
+        code: 'daily_session_limit',
+        message: msg,
+      },
+    })
+    assert.equal(mapped.body.error.details, undefined)
+    assert.equal(logBag.error_code, 'daily_session_limit')
+    assert.equal(logBag.error_message, msg)
+    assert.equal(logBag.error_details, undefined)
+  }
+
+  const logBagNoRetry = {}
+  const noRetry = mapProtocolClientError(
+    {
+      ok: false,
+      status: 429,
+      body: { type: 'error', error: { type: 'rate_limit_error', code: 'daily_session_limit', message: msg } },
+    },
+    logBagNoRetry,
+    'upstream_error',
+  )
+  assert.equal(noRetry.status, 429)
+  assert.equal(noRetry.retryAfterSec, undefined)
+  assert.equal(noRetry.body.error.code, 'daily_session_limit')
+  assert.equal(noRetry.body.error.details, undefined)
 })
 
 test('resolveMutedErrorClasses defaults to auth and accepts an empty list', () => {
@@ -609,4 +680,67 @@ test('classifyRequestError maps Gemini, Codex, license_*, local_slot_*, and API 
     .all()
     .map((r) => r.error_code)
   assert.deepEqual(kept.sort(), ['http_401', 'license_invalid'])
+})
+
+test('collectErrors hydrates last_vm_id, last_vm_code, top_vms (top 3), and recent.vm_code from slot_identities', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  db.exec(`
+    CREATE TABLE slot_identities (
+      slot_id TEXT PRIMARY KEY,
+      raw_id TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      slot_seq INTEGER NOT NULL,
+      slot_code TEXT NOT NULL,
+      email TEXT,
+      display_name TEXT,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO slot_identities VALUES
+      ('gemini:gemini-111111111111111111111111', 'gemini-111111111111111111111111', 'gemini', 1, 'g-01', 'a@g', NULL, 1, '2026-01-01', '2026-01-01'),
+      ('vm-01', 'vm-01', 'anthropic', 1, 'vm-a-01', 'b@a', NULL, 1, '2026-01-01', '2026-01-01'),
+      ('vm-31', 'vm-31', 'openai', 1, 'vm-c-01', 'c@o', NULL, 1, '2026-01-01', '2026-01-01'),
+      ('vm-32', 'vm-32', 'openai', 2, 'vm-c-02', 'd@o', NULL, 1, '2026-01-01', '2026-01-01');
+  `)
+  const rows = [
+    {
+      ts: '2026-08-20T01:05:00Z',
+      request_id: 'r1',
+      status: 429,
+      error_code: 'upstream_rate_limit',
+      vm_id: 'gemini:gemini-111111111111111111111111',
+    },
+    {
+      ts: '2026-08-20T01:04:00Z',
+      request_id: 'r2',
+      status: 429,
+      error_code: 'upstream_rate_limit',
+      vm_id: 'gemini:gemini-111111111111111111111111',
+    },
+    {
+      ts: '2026-08-20T01:03:00Z',
+      request_id: 'r3',
+      status: 429,
+      error_code: 'upstream_rate_limit',
+      vm_id: 'gemini:gemini-111111111111111111111111',
+    },
+    { ts: '2026-08-20T01:02:00Z', request_id: 'r4', status: 429, error_code: 'upstream_rate_limit', vm_id: 'vm-01' },
+    { ts: '2026-08-20T01:01:30Z', request_id: 'r5', status: 429, error_code: 'upstream_rate_limit', vm_id: 'vm-01' },
+    { ts: '2026-08-20T01:01:00Z', request_id: 'r6', status: 429, error_code: 'upstream_rate_limit', vm_id: 'vm-31' },
+    { ts: '2026-08-20T01:00:00Z', request_id: 'r7', status: 429, error_code: 'upstream_rate_limit', vm_id: 'vm-32' },
+  ]
+  const bag = collectErrors(rows, { db })
+  assert.equal(bag.by_code.length, 1)
+  const entry = bag.by_code[0]
+  assert.equal(entry.last_vm_id, 'gemini:gemini-111111111111111111111111')
+  assert.equal(entry.last_vm_code, 'g-01')
+  assert.deepEqual(entry.top_vms, [
+    { vm_id: 'gemini:gemini-111111111111111111111111', vm_code: 'g-01', count: 3 },
+    { vm_id: 'vm-01', vm_code: 'vm-a-01', count: 2 },
+    { vm_id: 'vm-31', vm_code: 'vm-c-01', count: 1 },
+  ])
+  assert.equal(bag.recent[0].vm_code, 'g-01')
+  db.close()
 })
